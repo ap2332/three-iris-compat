@@ -109,3 +109,70 @@ test("Geometry-only world0 ZIP uses settings in both stages", () => {
   delete files["shaders/world0/gbuffers_terrain.vsh"];
   assert.throws(() => new ShaderPack(zipSync(files)), /No fullscreen/);
 });
+
+import { fast, expression } from "./src/macros.ts";
+import { Properties } from "./src/uniforms.ts";
+import { promote } from "./src/es.ts";
+test("macro scopes, nested calls, precedence and inactive branches", () => {
+  assert.equal(
+    fast(`#define ADD(a,b) (a+b)
+#define THREE 3
+#ifdef WRONG
+#error inactive
+#elif defined(THREE) && ((THREE<<1)==6) && !defined WRONG
+ADD(THREE,
+ADD(2,1))
+#else
+#error inactive
+#endif
+#undef THREE
+#ifndef THREE
+ok
+#endif`),
+    "(3+(2+1))\nok",
+  );
+  assert.equal(expression("1 + 2 * 4 == 9 && (8 >> 1) == 4"), true);
+  assert.throws(() => fast("#if 1\nX"), /endif/);
+  assert.throws(() => fast("#error bad"), /bad/);
+});
+test("stage conditions depend on selected settings; cache is isolated", () => {
+  const p = new ShaderPack(data);
+  p.properties["program.composite.enabled"] = "EXTRA && !false";
+  assert.equal(p.enabled("composite"), true);
+  assert.equal(p.enabled("composite", { EXTRA: "false" }), false);
+  p.program("composite");
+  p.program("composite", { EXTRA: "false" });
+  assert.equal(p.cache.size, 2);
+  assert.deepEqual(p.program("composite").outputs, [0, 12]);
+});
+test("properties bind vectors and matrix components, isolate unsupported and cyclic inputs", () => {
+  const p = new Properties({
+    "variable.float.t": "frameCounter % 2",
+    "uniform.vec2.jitter": "vec2(if(t==0,0.5,-0.5)/width, m.1.0)",
+    "uniform.float.level": "smooth(1, brightness, 2, 2)",
+    "uniform.float.loop": "loop",
+    "uniform.float.bad": "unknown(3)",
+  });
+  const a = {
+    frameCounter: 1,
+    width: 4,
+    m: { elements: [0, 0, 0, 0, 7] },
+    brightness: 0,
+    frameTime: 1,
+  };
+  p.apply(a);
+  assert.deepEqual(a.jitter.toArray(), [-0.125, 7]);
+  assert.equal(a.level, 0);
+  assert(!("loop" in a));
+  assert(!("bad" in a));
+  const b = { brightness: 1, frameTime: 1 };
+  p.apply(b);
+  assert(b.level > 0 && b.level < 1);
+});
+test("desktop GLSL promotions preserve scientific literals and defer uniforms", () => {
+  const s = promote(
+    "uniform float clock;\nfloat phase=clock*0.2;\nvoid main(){vec3 v;v=4e-1 * v;}",
+  );
+  assert.match(s, /4e-1 \* v/);
+  assert.match(s, /main\(\)\{phase=clock/);
+});

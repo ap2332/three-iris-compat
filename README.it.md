@@ -15,3 +15,5 @@ node --test test.mjs
 [API](GUIDE.md)
 
 [0.2.0 · Terreno e ombre](GUIDE.md#geometry) · [0.3.0 · Acqua e MRT](GUIDE.md#water)
+
+[0.4.0 · Test di esecuzione](GUIDE.md#runtime)

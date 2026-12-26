@@ -17,9 +17,13 @@ export class IrisPipeline {
   get stages() {
     return [
       ...(this.geometry?.stages ?? []),
-      ...this.pack.stages.filter((k) => k.startsWith("deferred")),
+      ...this.passes
+        .map((p) => p.stage)
+        .filter((k) => k.startsWith("deferred")),
       ...(this.geometry?.water ? ["gbuffers_water"] : []),
-      ...this.pack.stages.filter((k) => !k.startsWith("deferred")),
+      ...this.passes
+        .map((p) => p.stage)
+        .filter((k) => !k.startsWith("deferred")),
     ];
   }
   private base: RT;
@@ -38,6 +42,8 @@ export class IrisPipeline {
   );
   private screen = new T.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   private history = new Map<number, T.Texture>();
+  private lastTime = 0;
+  private focus?: { targets: RT[]; mat: T.RawShaderMaterial };
   private frame = 0;
   private noise: T.Texture;
   private passes: Pass[] = [];
@@ -69,35 +75,73 @@ export class IrisPipeline {
     this.quad.frustumCulled = false;
     let total = 0;
     for (const k of pack.stages) {
-      const { stage, outputs, fragmentShader } = pack.program(k, settings);
+      if (!pack.enabled(k, settings)) continue;
+      const {
+        stage,
+        outputs,
+        fragmentShader,
+        vertexShader: custom,
+      } = pack.program(k, settings);
+      let fragment = fragmentShader;
+      if (/uniform\s+float\s+centerDepthSmooth\s*;/.test(fragment)) {
+        if (!renderer.extensions.has("EXT_color_buffer_float"))
+          throw Error("Focus needs float attachments");
+        fragment = fragment.replace(
+          /uniform\s+float\s+centerDepthSmooth\s*;/,
+          "uniform sampler2D irisFocus;\n#define centerDepthSmooth texelFetch(irisFocus,ivec2(0),0).x\n",
+        );
+        this.focus ??= {
+          targets: [0, 1].map(
+            () =>
+              new T.WebGLRenderTarget(1, 1, {
+                type: T.FloatType,
+                format: T.RedFormat,
+                depthBuffer: false,
+                minFilter: T.NearestFilter,
+                magFilter: T.NearestFilter,
+              }),
+          ),
+          mat: new T.RawShaderMaterial({
+            glslVersion: T.GLSL3,
+            vertexShader,
+            uniforms: {
+              depth: { value: null },
+              prev: { value: null },
+              weight: { value: 1 },
+            },
+            fragmentShader:
+              "precision highp float; uniform highp sampler2D depth,prev; uniform float weight;out float result;void main(){float d=texelFetch(depth,textureSize(depth,0)/2,0).x;result=mix(texelFetch(prev,ivec2(0),0).x,d,weight);}",
+          }),
+        };
+      }
+      const shaders = (custom ?? "") + fragment;
       if (
         outputs.length > gl.getParameter(gl.MAX_DRAW_BUFFERS) ||
         (total += outputs.length) > 24
       )
         throw Error("MRT budget exceeded");
       const uniforms: Record<string, T.IUniform> = Object.create(null);
-      for (const m of fragmentShader.matchAll(
-        /\buniform\s+(?:\w+\s+)([^;{}]+);/g,
-      ))
+      for (const m of shaders.matchAll(/\buniform\s+(?:\w+\s+)([^;{}]+);/g))
         for (const part of m[1].split(",")) {
           const name = part.trim().split(/[\s[=]/)[0];
           if (!/^\w+$/.test(name)) continue;
           if (
-            fragmentShader.match(new RegExp("\\b" + name + "\\b", "g"))!
-              .length > 1
+            shaders.match(new RegExp("\\b" + name + "\\b", "g"))!.length > 1
           ) {
             uniforms[name] = { value: null };
             this.inputs.add(name);
           }
         }
       const mat = new T.RawShaderMaterial({
-        vertexShader,
-        fragmentShader,
+        vertexShader: custom ?? vertexShader,
+        fragmentShader: fragment,
         uniforms,
         glslVersion: T.GLSL3,
         depthTest: false,
         depthWrite: false,
       });
+      if (fragment.includes("uniform sampler2D irisFocus;"))
+        uniforms.irisFocus = { value: null };
       const targets = [
         new T.WebGLRenderTarget(1, 1, {
           count: outputs.length,
@@ -114,13 +158,21 @@ export class IrisPipeline {
         }
       this.passes.push({ stage, outputs, mat, targets });
     }
-    if (mode === "post" && !pack.stages.length)
+    if (mode === "post" && !this.passes.length)
       throw Error("No post-processing stages");
     if (mode === "geometry" && !pack.hasPair("gbuffers_terrain"))
       throw Error("No terrain stage pair");
     const shadow =
       mode !== "post" &&
-      this.inputs.has("shadowtex0") &&
+      (this.inputs.has("shadowtex0") ||
+        this.inputs.has("shadowtex1") ||
+        ["gbuffers_terrain", "gbuffers_water"].some(
+          (k) =>
+            pack.hasPair(k) &&
+            pack.enabled(k, settings) &&
+            /\bshadowtex[01]\b/.test(pack.source(k, settings).code),
+        )) &&
+      pack.enabled("shadow", settings) &&
       pack.hasPair("shadow");
     const multi =
       mode === "auto" &&
@@ -128,8 +180,11 @@ export class IrisPipeline {
       pack.source("gbuffers_terrain", settings).outputs.length > 1;
     const terrain =
       pack.hasPair("gbuffers_terrain") &&
-      (mode === "geometry" || !pack.stages.length || shadow || multi);
-    const water = terrain && pack.hasPair("gbuffers_water");
+      (mode === "geometry" || !this.passes.length || shadow || multi);
+    const water =
+      terrain &&
+      pack.enabled("gbuffers_water", settings) &&
+      pack.hasPair("gbuffers_water");
     if (shadow || terrain) {
       this.geometry = new Geometry(
         pack,
@@ -211,6 +266,34 @@ export class IrisPipeline {
       }
       camera.updateMatrixWorld();
       const state: Record<string, any> = {
+        blockEntityId: -1,
+        currentRenderedItemId: 0,
+        heldBlockLightValue2: 0,
+        firstPersonCamera: true,
+        blindness: 0,
+        darknessFactor: 0,
+        darknessLightFactor: 0,
+        worldDay: 0,
+        eyeAltitude: camera.position.y,
+        eyeBrightness: new T.Vector2(0, 240),
+        cameraPositionFract: camera.position
+          .clone()
+          .sub(camera.position.clone().floor()),
+        screenBrightness: 1,
+        rainStrength: 0,
+        wetness: 0,
+        heldItemId: 0,
+        heldItemId2: 0,
+        entityId: 0,
+        entityColor: new T.Vector4(0, 0, 0, 0),
+        eyeBrightnessSmooth: new T.Vector2(0, 240),
+        fogStart:
+          scene.fog instanceof T.Fog ? scene.fog.near : camera.far * 0.25,
+        fogEnd: scene.fog instanceof T.Fog ? scene.fog.far : camera.far,
+        skyColor:
+          scene.background instanceof T.Color
+            ? scene.background
+            : new T.Color(0x8ecaff),
         fogColor: scene.fog?.color ?? new T.Color(),
         playerLookVector: camera.getWorldDirection(new T.Vector3()),
         heldBlockLightValue: 0,
@@ -239,6 +322,7 @@ export class IrisPipeline {
         worldTime,
         frameCounter: this.frame,
         frameTimeCounter: time,
+        frameTime: this.first ? 1 / 60 : Math.max(0, time - this.lastTime),
         cameraPosition: camera.position,
         gbufferProjection: camera.projectionMatrix,
         gbufferProjectionInverse: camera.projectionMatrixInverse,
@@ -300,6 +384,23 @@ export class IrisPipeline {
       };
       for (const { stage, outputs, mat, targets } of this.passes) {
         if (!stage.startsWith("deferred")) water();
+        if (this.focus && mat.uniforms.irisFocus && !state.irisFocus) {
+          const { targets: focus, mat: m } = this.focus,
+            idx = this.frame % 2;
+          m.uniforms.depth.value = state.depthtex0;
+          m.uniforms.prev.value = focus[1 - idx].texture;
+          m.uniforms.weight.value = this.first
+            ? 1
+            : 1 - Math.pow(0.5, Math.max(0, time - this.lastTime) / 1);
+          if (this.first) {
+            r.setRenderTarget(focus[1 - idx]);
+            r.clear();
+          }
+          this.quad.material = m;
+          r.setRenderTarget(focus[idx]);
+          r.render(this.quad, this.screen);
+          state.irisFocus = focus[idx].texture;
+        }
         const target = targets[this.frame % targets.length];
         for (const [key, u] of Object.entries(mat.uniforms)) {
           const m = /^colortex(\d+)$/.exec(key);
@@ -334,6 +435,7 @@ export class IrisPipeline {
       this.prevPosition.copy(camera.position);
       this.prevView.copy(camera.matrixWorldInverse);
       this.first = false;
+      this.lastTime = time;
       this.frame++;
     } finally {
       scene.overrideMaterial = override;
@@ -343,6 +445,8 @@ export class IrisPipeline {
     }
   }
   dispose() {
+    this.focus?.targets.forEach((t) => t.dispose());
+    this.focus?.mat.dispose();
     this.geometry?.dispose();
     for (const p of this.passes) {
       p.mat.dispose();

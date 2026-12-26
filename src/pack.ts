@@ -1,5 +1,6 @@
+import { promote } from "./es.ts";
 import { unzipSync, strFromU8 } from "fflate";
-import preprocess from "@shaderfrog/glsl-parser/preprocessor/index.js";
+import preprocess, { expression } from "./macros.ts";
 export type Settings = Record<string, string>;
 export type Option = {
   name: string;
@@ -132,6 +133,33 @@ export class ShaderPack {
     }
     return out;
   }
+  enabled(stage: string, settings: Settings = {}) {
+    const key = this.files.has("world0/" + stage + ".fsh")
+      ? "world0/" + stage
+      : stage;
+    const condition =
+      this.properties["program." + key + ".enabled"] ??
+      this.properties["program." + stage + ".enabled"];
+    if (!condition) return true;
+    let unknown = false;
+    const text = condition.replace(/\b[A-Za-z_]\w*\b/g, (k) => {
+      const option = this.options.get(k);
+      const v = ["true", "false"].includes(k)
+        ? k
+        : option
+          ? Object.hasOwn(settings, k)
+            ? settings[k]
+            : option.initial
+          : undefined;
+      if (v === undefined) {
+        unknown = true;
+        return "0";
+      }
+      return v === "true" ? "1" : v === "false" ? "0" : v;
+    });
+    return unknown || expression(text);
+  }
+  cache = new Map<string, { code: string; outputs: number[] }>();
   hasPair(stage: string) {
     return [".vsh", ".fsh"].every(
       (ext) =>
@@ -177,6 +205,9 @@ export class ShaderPack {
         );
     };
     const file = stage + ext;
+    const key = JSON.stringify([file, settings]);
+    const cached = this.cache.get(key);
+    if (cached) return { ...cached, expand };
     const raw = expand(
       this.files.has("world0/" + file) ? "world0/" + file : file,
       [],
@@ -187,7 +218,9 @@ export class ShaderPack {
         /\/\*\s*(DRAWBUFFERS|RENDERTARGETS)\s*:\s*([\d,\s]+)\*\//g,
         (_, kind, ids) => `\nIRIS_${kind}_${ids.replace(/\s/g, "")}\n`,
       );
-    let code = preprocess("#define MC_VERSION 12104\n" + src + "\n");
+    let code = preprocess(
+      "#define MC_VERSION 12104\n#define MC_RENDER_QUALITY 1.0\n" + src + "\n",
+    );
     let outputs = [0];
     code = code.replace(
       /IRIS_(DRAWBUFFERS|RENDERTARGETS)_([\d,]+)/g,
@@ -199,10 +232,13 @@ export class ShaderPack {
     if (stage === "final") outputs = [0];
     if (outputs.some((i) => i > 15) || new Set(outputs).size !== outputs.length)
       throw Error("Invalid MRT");
+    if (this.cache.size >= 96) this.cache.clear();
+    this.cache.set(key, { code, outputs });
     return { code, outputs, expand };
   }
   program(stage: string, settings: Settings = {}) {
     let { code, outputs, expand } = this.source(stage, settings);
+    code = promote(code);
     if (/\bvarying\s+vec4\b/.test(code)) {
       const pair = stage + ".vsh",
         vertex = expand(
@@ -214,9 +250,22 @@ export class ShaderPack {
         return pass.test(vertex) ? "const vec4 " + name + "=vec4(1.0);" : decl;
       });
     }
+    let vertexShader: string | undefined;
+    if (/\bflat\s+(?:in|varying)\s+/.test(code) && this.hasPair(stage)) {
+      const v = this.source(stage, settings, ".vsh").code;
+      vertexShader =
+        "precision highp float; precision highp int; in vec3 position; in vec2 uv;\n" +
+        promote(v)
+          .replace(/\bvarying\b/g, "out")
+          .replace(/\bgl_Vertex\b/g, "vec4(uv,0.,1.)")
+          .replace(/\bgl_MultiTexCoord0\b/g, "vec4(uv,0.,1.)")
+          .replace(/\bftransform\s*\(\s*\)/g, "vec4(position,1.)");
+      code = code.replace(/\bvarying\b/g, "in");
+    }
     const uv = new Set<string>();
     code = code
       .replace(/\b(varying|in)\s+vec2\s+(\w+)\s*;/g, (_, q, k) => {
+        if (vertexShader) return _;
         uv.add(k);
         return "";
       })
@@ -233,7 +282,7 @@ export class ShaderPack {
       [...code.matchAll(/\b(?:float|vec[234])\s+(\w+)\b/g)].map((m) => m[1]),
     );
     code = code.replace(
-      /(?<![\w.])(\d+)(\s*[-+*/]\s*\(?\s*)(\w+)/g,
+      /(?<![\w.])(?<![eE][+-])(\d+)(\s*[-+*/]\s*\(?\s*)(\w+)/g,
       (whole, n, op, v) => (floats.has(v) ? n + ".0" + op + v : whole),
     );
     code = code.replace(/\bmod\(([^,()]+),\s*([+-]?\d+)\s*\)/g, "mod($1,$2.0)");
@@ -249,12 +298,12 @@ export class ShaderPack {
         "float $1=float($2);",
       )
       .replace(
-        /(?<![\w.])(\d+)(\s*[-+*/]\s*(?:min|max|clamp|float)\s*\()/g,
+        /(?<![\w.])(?<![eE][+-])(\d+)(\s*[-+*/]\s*(?:min|max|clamp|float)\s*\()/g,
         "$1.0$2",
       )
       .replace(/(\d+\.\d+\s*[-+]\s*)(\d+)\b(?!\.)/g, "$1$2.0")
       .replace(/(\d+\.\d+\s*[-+]\s*)int\(([^()]+)\)/g, "$1float(int($2))")
-      .replace(/(?<![\w.])(\d+)(\s*\*\s*\d+\.\d+)/g, "$1.0$2")
+      .replace(/(?<![\w.])(?<![eE][+-])(\d+)(\s*\*\s*\d+\.\d+)/g, "$1.0$2")
       .replace(/(\)\s*\*\s*)(\d+)(\s*[-+]\s*int\()/g, "$1$2.0$3");
     const ints = new Set([...code.matchAll(/\bint\s+(\w+)/g)].map((m) => m[1]));
     code = code
@@ -263,8 +312,9 @@ export class ShaderPack {
         (whole, expr, k) => (ints.has(k) ? expr + "float(" + k + ");" : whole),
       )
       .replace(/(\bfloat\s+\w+\s*=\s*[^;\n]*\)\s*\/\s*)(\d+)\s*;/g, "$1$2.0;")
-      .replace(/(?<![\w.])(\d+)(\s*[-+]\s*)(\w+)\./g, (whole, n, op, k) =>
-        floats.has(k) ? n + ".0" + op + k + "." : whole,
+      .replace(
+        /(?<![\w.])(?<![eE][+-])(\d+)(\s*[-+]\s*)(\w+)\./g,
+        (whole, n, op, k) => (floats.has(k) ? n + ".0" + op + k + "." : whole),
       )
       .replace(/(\d+\.\d+\s*[-+]\s*)int\(([^()]+)\)/g, "$1float(int($2))");
     code = code.replace(
@@ -277,13 +327,14 @@ export class ShaderPack {
         floats.has(k) ? fn + "(" + k + "," + n + ".0)" : whole,
     );
     let header =
-      "precision highp float; precision highp int; precision highp sampler2D;\nin vec2 irisUV;\n";
+      "precision highp float; precision highp int; precision highp sampler2D;\n";
+    if (!vertexShader) header += "in vec2 irisUV;\n";
     for (const name of uv) header += `#define ${name} irisUV\n`;
     outputs.forEach((id, i) => {
       if (code.includes("irisOut" + i))
         header += `layout(location=${i}) out vec4 irisOut${i};\n`;
     });
-    return { stage, outputs, fragmentShader: header + code };
+    return { stage, outputs, vertexShader, fragmentShader: header + code };
   }
 }
 function rank(n: string) {

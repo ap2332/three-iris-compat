@@ -1,4 +1,4 @@
-# Three Iris Compat 0.3.0
+# Three Iris Compat 0.4.0
 
 Use a TypeScript bundler and one copy of Three.js. Use WebGL 2. The input must be a trusted Iris shader ZIP. A shader can stall the browser or GPU. File limits are not a sandbox.
 
@@ -12,7 +12,7 @@ pipeline.render(scene, camera, seconds, 6000)
 // Call pipeline.dispose() when you remove the pipeline.
 ```
 
-Use `pack.options`, `pack.labels` and `pack.profile(name)` to create controls. Pass validated option strings to the constructor. Render a candidate before you dispose of the active pipeline. Inspect `pack.skipped`. The runtime selects root or world0 deferred, composite and final fragments. It uses a full-screen replacement vertex shader, browser GLSL preprocessing, sequential render targets, selected history buffers, camera state and optional noise. It supports only a subset of desktop GLSL. Literal conversion is heuristic. The input scene uses native Three.js materials. Depth slots share scene depth until the water pass. The optional normal and diffuse light passes approximate colortex1 and 2. They are not Minecraft light maps. No compute, SSBO, complete properties evaluation, WebGPU or visual parity is claimed.
+Use `pack.options`, `pack.labels` and `pack.profile(name)` to create controls. Pass validated option strings to the constructor. Render a candidate before you dispose of the active pipeline. Inspect `pack.skipped`. The runtime selects root or world0 deferred, composite and final fragments. It normally uses a replacement vertex shader, browser GLSL preprocessing, sequential render targets, selected history buffers, camera state and optional noise. It supports only a subset of desktop GLSL. Literal conversion is heuristic. The input scene uses native Three.js materials. Depth slots share scene depth until the water pass. The optional normal and diffuse light passes approximate colortex1 and 2. They are not Minecraft light maps. No compute, SSBO, complete properties evaluation, WebGPU or visual parity is claimed.
 
 ## Local server
 
@@ -26,6 +26,14 @@ Use opaque static or instanced meshes. Set `mesh.userData.irisStage=false` to ke
 
 ## Water
 
-Tag a static mesh with `mesh.userData.irisStage = "gbuffers_water"`. Auto mode also selects terrain when preprocessing returns multiple terrain outputs. Use `geometry` to request a single-target terrain pair with post passes. If terrain is active and the ZIP contains a water pair, the renderer runs water after deferred and before composite or final. Use `post` to bypass geometry. Use trusted packs only. Preprocessing is synchronous.
+Tag a static mesh with `mesh.userData.irisStage = "gbuffers_water"`. Auto mode also selects terrain when preprocessing returns multiple terrain outputs. Use `geometry` to request a single-target terrain pair with post passes. If terrain is active and the ZIP contains a water pair, the renderer runs water after deferred and before composite or final. Use `post` to bypass geometry. Use trusted packs only. The library API is synchronous. Use a worker for ZIP preparation.
 
 Terrain and water can use different logical output lists. The physical count must fit both WebGL draw-buffer and attachment limits. A separate target copies depth and previous colors. Missing outputs start at zero. Inputs use the previous textures, not the active framebuffer. Water writes depthtex0. Depthtex1 and depthtex2 retain opaque depth. The renderer uses standard alpha blending for water, not per-attachment properties. It does not simulate a fluid volume. Mesh normalMap and physical specularIntensityMap supply normals and specular. They are not LabPBR conversions. No separate hand depth, full block IDs, or pack-specific format selection is implemented.
+
+## Runtime
+
+Version 0.4.0 adds a bounded macro scanner. It handles nested `#if`, `#elif`, `#ifdef`, `#ifndef`, `defined`, line joins, and many function macros. It does not implement the full C preprocessor. Use `pack.enabled(stage, settings)` to check a program condition. Unknown option names keep the program in the plan. The ZIP scan still lists inactive files. The source cache uses the stage, extension, and selected settings. Treat the file map and cached results as read-only.
+
+Geometry mode resolves a subset of `variable.*` and `uniform.*` arithmetic, vectors, matrix elements, conditional values and time smoothing. Unsupported functions and cycles leave values unbound. Smoothing is approximate. The runtime uses a directional light and one opaque shadow map for both shadow samplers. It can read a simple water ID from `block.properties`. Set `mesh.userData.irisBlockId` to override the ID. It does not evaluate all block conditions.
+
+A fragment with flat inputs can use its ZIP vertex pair. The runtime converts some scalar literals, vector operations and global initializers for GLSL ES. This is not a type checker. For `centerDepthSmooth`, the GPU filters the center depth into two alternating 1×1 float targets. This requires `EXT_color_buffer_float`. It uses a one-second half-life. The main thread still creates and links WebGL programs. Limit loaded shaders to trusted sources.

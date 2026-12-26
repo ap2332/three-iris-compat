@@ -1,3 +1,5 @@
+import { Properties } from "./uniforms.ts";
+import { promote } from "./es.ts";
 import { Layer, select } from "./layer.ts";
 import * as T from "three";
 import type { ShaderPack, Settings } from "./pack.ts";
@@ -7,35 +9,43 @@ function convert(code: string, vertex: boolean) {
   const floats = new Set(
     [...code.matchAll(/\bfloat\s+(\w+)/g)].map((m) => m[1]),
   );
-  return code
+  return promote(code)
     .replace(
       /\b(\w+)(\s*(?:==|!=|[-+*/])\s*)(\d+)\b(?!\.)/g,
       (expr, v, op, n) => (floats.has(v) ? expr + ".0" : expr),
     )
-    .replace(/(?<![\w.])(\d+)(\s*[-+*/]\s*)(\w+)/g, (expr, n, op, v) =>
-      floats.has(v) ? n + ".0" + op + v : expr,
+    .replace(
+      /(?<![\w.])(?<![eE][+-])(\d+)(\s*[-+*/]\s*)(\w+)/g,
+      (expr, n, op, v) => (floats.has(v) ? n + ".0" + op + v : expr),
     )
     .replace(/\bvarying\b/g, vertex ? "out" : "in")
+    .replace(/\battribute\s+vec4\s+mc_Entity\s*;/g, "uniform vec4 mc_Entity;")
     .replace(/\battribute\b/g, "in")
     .replace(/\btexture\b(?!\s*\()/g, "irisAlbedo")
     .replace(/\btexture2D\b/g, "texture")
     .replace(/\bsmoothstep\(\s*(\d+)\s*,\s*(\d+\.\d+)/g, "smoothstep($1.0,$2")
     .replace(/(\d+\.\d+\s*\/\s*)(\d+)\b(?!\.)/g, "$1$2.0")
-    .replace(/(?<![\w.])(\d+)(\s*-\s*[a-zA-Z_]\w*\s*\)\s*\+)/g, "$1.0$2");
+    .replace(
+      /(?<![\w.])(?<![eE][+-])(\d+)(\s*-\s*[a-zA-Z_]\w*\s*\)\s*\+)/g,
+      "$1.0$2",
+    );
 }
 function program(pack: ShaderPack, stage: string, options: Settings) {
   const v = pack.source(stage, options, ".vsh"),
     f = pack.source(stage, options);
   const vert = convert(v.code, true)
+    .replace(/\bnormal\b/g, "irisUserNormal")
     .replace(/gl_TextureMatrix\s*\[[01]\]/g, "mat4(1.)")
     .replace(
       /\bftransform\s*\(\s*\)/g,
       "(gl_ModelViewProjectionMatrix * gl_Vertex)",
     );
-  let frag = convert(f.code, false).replace(
-    /gl_FragColor|gl_FragData\s*\[\s*(\d+)\s*\]/g,
-    (_, i) => "irisTarget" + (i ?? 0),
-  );
+  let frag = convert(f.code, false)
+    .replace(/\bnormal\b/g, "irisUserNormal")
+    .replace(
+      /gl_FragColor|gl_FragData\s*\[\s*(\d+)\s*\]/g,
+      (_, i) => "irisTarget" + (i ?? 0),
+    );
   if (stage === "shadow" && !/\bout\s+vec4|irisTarget/.test(frag))
     frag =
       "layout(location=0) out vec4 irisDepthOnly;\n" +
@@ -59,6 +69,8 @@ export class Geometry {
   water?: Layer;
   private programs = new Map<string, ReturnType<typeof program>>();
   private materials = new Map<string, T.RawShaderMaterial>();
+  private props: Properties;
+  private waterID = 0;
   private white = solid();
   private lamp = solid();
   private sun = new T.OrthographicCamera(-42, 42, 42, -42, 0.1, 200);
@@ -75,6 +87,12 @@ export class Geometry {
     type: T.TextureDataType,
     limit: number,
   ) {
+    this.props = new Properties(pack.properties);
+    const blocks = pack.files.get("block.properties") ?? "";
+    const waterMatch = blocks.match(
+      /^\s*block\.(\d+)\s*=\s*(?:[^#\n]*?\s)?(?:minecraft:)?water(?:\s|$)/m,
+    );
+    this.waterID = Number(waterMatch?.[1] ?? 0);
     if (water) {
       const w = program(pack, "gbuffers_water", options);
       this.programs.set("gbuffers_water", w);
@@ -86,7 +104,10 @@ export class Geometry {
         this.terrain = new Layer(t.outputs, type, limit);
       this.programs.set("gbuffers_terrain", t);
       this.stages.push("gbuffers_terrain");
-      if (pack.hasPair("gbuffers_hand")) {
+      if (
+        pack.hasPair("gbuffers_hand") &&
+        pack.enabled("gbuffers_hand", options)
+      ) {
         const h = program(pack, "gbuffers_hand", options);
         if (h.outputs[0] !== 0 || h.outputs.length > 4)
           throw Error("Unsupported hand MRT");
@@ -111,6 +132,7 @@ export class Geometry {
     const key = [
       stage,
       source.uuid,
+      mesh.userData.irisBlockId,
       !!inst.isInstancedMesh,
       !!inst.instanceColor,
       !!mesh.geometry.attributes.color,
@@ -119,10 +141,13 @@ export class Geometry {
     if (!m) {
       const { vert, frag } = this.programs.get(stage)!;
       const uniforms: Record<string, T.IUniform> = Object.create(null);
-      for (const [, name] of (vert + "\n" + frag).matchAll(
-        /\buniform\s+\w+\s+(\w+)\s*;/g,
+      for (const [, names] of (vert + "\n" + frag).matchAll(
+        /\buniform\s+\w+\s+([^;{}]+);/g,
       ))
-        uniforms[name] = { value: null };
+        for (const part of names.split(",")) {
+          const name = part.trim();
+          if (/^\w+$/.test(name)) uniforms[name] = { value: null };
+        }
       uniforms.irisTint = { value: source.color };
       uniforms.irisEye = { value: state.cameraPosition };
       const vertexShader =
@@ -162,6 +187,13 @@ export class Geometry {
     }
     const values = {
       ...state,
+      mc_Entity: new T.Vector4(
+        mesh.userData.irisBlockId ??
+          (stage === "gbuffers_water" ? this.waterID : 0),
+        0,
+        0,
+        0,
+      ),
       irisEye: state.cameraPosition,
       irisTint: source.color ?? new T.Color(),
       irisAlbedo: source.map ?? this.white,
@@ -169,6 +201,11 @@ export class Geometry {
       specular:
         (source as T.MeshPhysicalMaterial).specularIntensityMap ??
         state.specular,
+      tex: source.map ?? this.white,
+      gcolor:
+        stage === "gbuffers_terrain"
+          ? (source.map ?? this.white)
+          : state.gcolor,
       gtexture: source.map ?? this.white,
       lightmap: state.lightmap ?? this.lamp,
     };
@@ -235,6 +272,20 @@ export class Geometry {
           waterMeshes.add(obj);
       }
     });
+    if (sun) {
+      const light = sun
+        .getWorldPosition(new T.Vector3())
+        .sub(sun.target.getWorldPosition(new T.Vector3()))
+        .transformDirection(camera.matrixWorldInverse)
+        .multiplyScalar(100);
+      state.sunPosition ??= light;
+      state.shadowLightPosition ??= light;
+      state.moonPosition ??= light.clone().negate();
+    }
+    state.upPosition = new T.Vector3(0, 1, 0)
+      .transformDirection(camera.matrixWorldInverse)
+      .multiplyScalar(100);
+    this.props.apply(state);
     try {
       if (this.shadow) {
         if (!sun) throw Error("shadow: missing directional light");
@@ -249,8 +300,10 @@ export class Geometry {
         c.lookAt(camera.position);
         c.updateMatrixWorld();
         state.shadowProjection = c.projectionMatrix;
+        state.shadowProjectionInverse = c.projectionMatrixInverse;
+        state.shadowModelViewInverse = c.matrixWorld;
         state.shadowModelView = c.matrixWorldInverse;
-        state.shadowtex0 = this.shadow.depthTexture;
+        state.shadowtex1 = state.shadowtex0 = this.shadow.depthTexture;
         scene.background = null;
         const hidden: T.Object3D[] = [];
         try {
