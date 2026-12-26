@@ -1,3 +1,4 @@
+import { Layer, select } from "./layer.ts";
 import * as T from "three";
 import type { ShaderPack, Settings } from "./pack.ts";
 const precision =
@@ -54,6 +55,8 @@ function solid() {
   return t;
 }
 export class Geometry {
+  terrain?: Layer;
+  water?: Layer;
   private programs = new Map<string, ReturnType<typeof program>>();
   private materials = new Map<string, T.RawShaderMaterial>();
   private white = solid();
@@ -68,11 +71,19 @@ export class Geometry {
     options: Settings,
     shadow: boolean,
     terrain: boolean,
+    water: boolean,
+    type: T.TextureDataType,
+    limit: number,
   ) {
+    if (water) {
+      const w = program(pack, "gbuffers_water", options);
+      this.programs.set("gbuffers_water", w);
+      this.water = new Layer(w.outputs, type, limit);
+    }
     if (terrain) {
       const t = program(pack, "gbuffers_terrain", options);
-      if (t.outputs.join() != "0")
-        throw Error("Terrain requires single colortex0");
+      if (t.outputs.join() !== "0")
+        this.terrain = new Layer(t.outputs, type, limit);
       this.programs.set("gbuffers_terrain", t);
       this.stages.push("gbuffers_terrain");
       if (pack.hasPair("gbuffers_hand")) {
@@ -119,6 +130,8 @@ export class Geometry {
         `in vec3 position,normal; in vec2 uv;
  uniform mat4 modelMatrix,viewMatrix,projectionMatrix;
  uniform vec3 irisEye,irisTint;
+ #define gl_Normal normal
+ #define gl_NormalMatrix transpose(inverse(mat3(viewMatrix*irisModel)))
  ${inst.isInstancedMesh ? "in mat4 instanceMatrix;" : ""}
  ${inst.instanceColor ? "in vec3 instanceColor;" : ""}
  ${mesh.geometry.attributes.color ? "in vec3 color;" : ""}
@@ -135,13 +148,15 @@ export class Geometry {
       // GLSL ES reserves gl_ identifiers even for macro definitions.
       m = new T.RawShaderMaterial({
         vertexShader: vertexShader.replace(
-          /\bgl_(Vertex|ModelViewMatrix|ModelViewProjectionMatrix|ProjectionMatrix|Color|MultiTexCoord[01])\b/g,
+          /\bgl_(Normal|NormalMatrix|Vertex|ModelViewMatrix|ModelViewProjectionMatrix|ProjectionMatrix|Color|MultiTexCoord[01])\b/g,
           "iris_$1",
         ),
         fragmentShader: precision + frag,
         glslVersion: T.GLSL3,
         uniforms,
         side: source.side,
+        transparent: stage === "gbuffers_water",
+        depthWrite: true,
       });
       this.materials.set(key, m);
     }
@@ -150,11 +165,18 @@ export class Geometry {
       irisEye: state.cameraPosition,
       irisTint: source.color ?? new T.Color(),
       irisAlbedo: source.map ?? this.white,
+      normals: source.normalMap ?? state.normals,
+      specular:
+        (source as T.MeshPhysicalMaterial).specularIntensityMap ??
+        state.specular,
       gtexture: source.map ?? this.white,
       lightmap: state.lightmap ?? this.lamp,
     };
     for (const [name, u] of Object.entries(m.uniforms)) {
-      if (!Object.hasOwn(values, name))
+      if (
+        !Object.hasOwn(values, name) ||
+        values[name as keyof typeof values] == null
+      )
         throw Error(`${stage}: missing ${name}`);
       u.value = values[name as keyof typeof values];
     }
@@ -169,6 +191,24 @@ export class Geometry {
   ) {
     const saved = new Map<T.Mesh, T.Material>(),
       bg = scene.background;
+    const terrainMeshes = new Set<T.Object3D>(),
+      waterMeshes = new Set<T.Object3D>();
+    const drawOpaque = () => {
+      r.setRenderTarget(base);
+      select(
+        scene,
+        (o) => !waterMeshes.has(o) && (!this.terrain || !terrainMeshes.has(o)),
+        () => r.render(scene, camera),
+      );
+      this.terrain?.render(
+        r,
+        scene,
+        camera,
+        base,
+        new Map([[0, base.texture]]),
+        (o) => terrainMeshes.has(o),
+      );
+    };
     const level = Math.round(
       255 *
         (0.16 +
@@ -185,11 +225,15 @@ export class Geometry {
         obj instanceof T.Mesh &&
         !Array.isArray(obj.material) &&
         !obj.material.isShaderMaterial &&
-        !obj.material.transparent &&
+        (!obj.material.transparent ||
+          obj.userData.irisStage === "gbuffers_water") &&
         !(obj instanceof T.SkinnedMesh) &&
         obj.userData.irisStage !== false
-      )
+      ) {
         saved.set(obj, obj.material);
+        if (this.water && obj.userData.irisStage === "gbuffers_water")
+          waterMeshes.add(obj);
+      }
     });
     try {
       if (this.shadow) {
@@ -213,7 +257,9 @@ export class Geometry {
           scene.traverseVisible((o) => {
             if (
               o instanceof T.Mesh &&
-              (!saved.has(o) || o.userData.irisStage === "gbuffers_hand")
+              (waterMeshes.has(o) ||
+                !saved.has(o) ||
+                o.userData.irisStage === "gbuffers_hand")
             )
               hidden.push(o);
           });
@@ -233,7 +279,12 @@ export class Geometry {
       }
       for (const [obj, original] of saved) {
         obj.material = original;
-        const stage = obj.userData.irisStage ?? "gbuffers_terrain";
+        if (waterMeshes.has(obj)) continue;
+        const stage =
+          obj.userData.irisStage === "gbuffers_water" || !obj.userData.irisStage
+            ? "gbuffers_terrain"
+            : obj.userData.irisStage;
+        if (stage === "gbuffers_terrain") terrainMeshes.add(obj);
         if (this.programs.has(stage) && stage.startsWith("gbuffers_"))
           obj.material = this.material(obj, stage, state);
       }
@@ -257,22 +308,64 @@ export class Geometry {
           arms.forEach((o) => (o.visible = false));
           scene.background = bg;
           r.setClearAlpha(oldAlpha);
-          r.setRenderTarget(base);
-          r.render(scene, camera);
+          drawOpaque();
         } finally {
           r.setClearAlpha(oldAlpha);
           [...regular, ...arms].forEach((o) => (o.visible = true));
         }
       } else {
-        r.setRenderTarget(base);
-        r.render(scene, camera);
+        drawOpaque();
       }
     } finally {
       for (const [obj, original] of saved) obj.material = original;
       scene.background = bg;
     }
   }
+  drawWater(
+    r: T.WebGLRenderer,
+    scene: T.Scene,
+    camera: T.Camera,
+    base: T.WebGLRenderTarget,
+    buffers: Map<number, T.Texture>,
+    state: Record<string, any>,
+  ) {
+    if (!this.water) return;
+    const inputs = { ...state };
+    for (const [id, t] of buffers) {
+      inputs["colortex" + id] = t;
+      if (id === 0) inputs.gcolor = t;
+      if (id >= 4 && id <= 7) inputs["gaux" + (id - 3)] = t;
+    }
+    const saved = new Map<T.Mesh, T.Material>();
+    try {
+      scene.traverseVisible((o) => {
+        if (
+          o instanceof T.Mesh &&
+          o.userData.irisStage === "gbuffers_water" &&
+          !Array.isArray(o.material) &&
+          !o.material.isShaderMaterial &&
+          !(o instanceof T.SkinnedMesh)
+        ) {
+          saved.set(o, o.material);
+          o.material = this.material(o, "gbuffers_water", inputs);
+        }
+      });
+      this.water.render(
+        r,
+        scene,
+        camera,
+        this.terrain?.target ?? base,
+        buffers,
+        (o) => o instanceof T.Mesh && saved.has(o),
+      );
+      state.depthtex0 = this.water.target.depthTexture;
+    } finally {
+      for (const [o, m] of saved) o.material = m;
+    }
+  }
   dispose() {
+    this.terrain?.dispose();
+    this.water?.dispose();
     this.handTarget?.dispose();
     this.white.dispose();
     this.lamp.dispose();

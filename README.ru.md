@@ -14,4 +14,4 @@ node --test test.mjs
 
 [API](GUIDE.md)
 
-[0.2.0 · Рельеф и тени](GUIDE.md#geometry)
+[0.2.0 · Рельеф и тени](GUIDE.md#geometry) · [0.3.0 · Вода и MRT](GUIDE.md#water)

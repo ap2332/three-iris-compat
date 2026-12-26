@@ -14,4 +14,4 @@ node --test test.mjs
 
 [API](GUIDE.md)
 
-[0.2.0 · 지형 및 그림자](GUIDE.md#geometry)
+[0.2.0 · 지형 및 그림자](GUIDE.md#geometry) · [0.3.0 · 수면 및 MRT](GUIDE.md#water)

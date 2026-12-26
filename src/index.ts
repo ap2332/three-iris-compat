@@ -15,7 +15,12 @@ type Pass = {
 export class IrisPipeline {
   private geometry?: Geometry;
   get stages() {
-    return [...(this.geometry?.stages ?? []), ...this.pack.stages];
+    return [
+      ...(this.geometry?.stages ?? []),
+      ...this.pack.stages.filter((k) => k.startsWith("deferred")),
+      ...(this.geometry?.water ? ["gbuffers_water"] : []),
+      ...this.pack.stages.filter((k) => !k.startsWith("deferred")),
+    ];
   }
   private base: RT;
   private normals: RT;
@@ -117,11 +122,27 @@ export class IrisPipeline {
       mode !== "post" &&
       this.inputs.has("shadowtex0") &&
       pack.hasPair("shadow");
+    const multi =
+      mode === "auto" &&
+      pack.hasPair("gbuffers_terrain") &&
+      pack.source("gbuffers_terrain", settings).outputs.length > 1;
     const terrain =
       pack.hasPair("gbuffers_terrain") &&
-      (mode === "geometry" || !pack.stages.length || shadow);
+      (mode === "geometry" || !pack.stages.length || shadow || multi);
+    const water = terrain && pack.hasPair("gbuffers_water");
     if (shadow || terrain) {
-      this.geometry = new Geometry(pack, settings, shadow, terrain);
+      this.geometry = new Geometry(
+        pack,
+        settings,
+        shadow,
+        terrain,
+        water,
+        type,
+        Math.min(
+          gl.getParameter(gl.MAX_DRAW_BUFFERS),
+          gl.getParameter(gl.MAX_COLOR_ATTACHMENTS),
+        ),
+      );
     }
   }
   async loadNoise() {
@@ -164,7 +185,10 @@ export class IrisPipeline {
             h *
             this.passes.reduce(
               (n, p) => n + p.outputs.length * p.targets.length,
-              1 + (this.geometry?.handTarget?.textures.length ?? 0),
+              1 +
+                (this.geometry?.terrain?.outputs.length ?? 0) +
+                (this.geometry?.water?.outputs.length ?? 0) +
+                (this.geometry?.handTarget?.textures.length ?? 0),
             ) >
           64000000
         )
@@ -240,6 +264,16 @@ export class IrisPipeline {
       }
       const buffers = new Map(this.history);
       buffers.set(0, this.base.texture);
+      const terrainLayer = this.geometry?.terrain;
+      if (terrainLayer) {
+        terrainLayer.outputs.forEach((id, i) =>
+          buffers.set(id, terrainLayer.target.textures[i]),
+        );
+        state.depthtex0 =
+          state.depthtex1 =
+          state.depthtex2 =
+            terrainLayer.target.depthTexture;
+      }
       this.geometry?.hand.forEach((id, i) =>
         buffers.set(id, this.geometry!.handTarget!.textures[i + 1]),
       );
@@ -254,7 +288,18 @@ export class IrisPipeline {
         r.render(scene, camera);
         buffers.set(id, target.texture);
       }
+      scene.background = bg;
+      scene.overrideMaterial = override;
+      let pending = !!this.geometry?.water;
+      const water = () => {
+        if (!pending) return;
+        pending = false;
+        this.geometry!.drawWater(r, scene, camera, this.base, buffers, state);
+        const err = this.first ? gl.getError() : 0;
+        if (error || err) throw Error("Water: " + (error || err));
+      };
       for (const { stage, outputs, mat, targets } of this.passes) {
+        if (!stage.startsWith("deferred")) water();
         const target = targets[this.frame % targets.length];
         for (const [key, u] of Object.entries(mat.uniforms)) {
           const m = /^colortex(\d+)$/.exec(key);
@@ -280,6 +325,7 @@ export class IrisPipeline {
           if (targets.length > 1) this.history.set(id, target.textures[i]);
         });
       }
+      water();
       this.display.map = buffers.get(0)!;
       this.quad.material = this.display;
       r.setRenderTarget(old);

@@ -14,4 +14,4 @@ node --test test.mjs
 
 [API](GUIDE.md)
 
-[0.2.0 · 地形與陰影](GUIDE.md#geometry)
+[0.2.0 · 地形與陰影](GUIDE.md#geometry) · [0.3.0 · 水面與多重渲染目標](GUIDE.md#water)
