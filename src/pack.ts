@@ -111,7 +111,8 @@ export class ShaderPack {
         !this.stages.includes(k.replace("world0/", "").slice(0, -4)) ||
         k.endsWith(".csh"),
     );
-    if (!this.stages.length) throw Error("No fullscreen stages");
+    if (!this.stages.length && !this.hasPair("gbuffers_terrain"))
+      throw Error("No fullscreen stages");
   }
   profile(name: string, stack: string[] = []): Settings {
     const line = this.properties["profile." + name];
@@ -131,7 +132,13 @@ export class ShaderPack {
     }
     return out;
   }
-  program(stage: string, settings: Settings = {}) {
+  hasPair(stage: string) {
+    return [".vsh", ".fsh"].every(
+      (ext) =>
+        this.files.has(stage + ext) || this.files.has("world0/" + stage + ext),
+    );
+  }
+  source(stage: string, settings: Settings = {}, ext = ".fsh") {
     let budget = 4 * 1024 ** 2,
       includes = 0;
     const expand = (path: string, chain: string[]): string => {
@@ -169,7 +176,7 @@ export class ShaderPack {
           },
         );
     };
-    const file = stage + ".fsh";
+    const file = stage + ext;
     const raw = expand(
       this.files.has("world0/" + file) ? "world0/" + file : file,
       [],
@@ -192,6 +199,10 @@ export class ShaderPack {
     if (stage === "final") outputs = [0];
     if (outputs.some((i) => i > 15) || new Set(outputs).size !== outputs.length)
       throw Error("Invalid MRT");
+    return { code, outputs, expand };
+  }
+  program(stage: string, settings: Settings = {}) {
+    let { code, outputs, expand } = this.source(stage, settings);
     if (/\bvarying\s+vec4\b/.test(code)) {
       const pair = stage + ".vsh",
         vertex = expand(

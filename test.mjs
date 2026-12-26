@@ -89,3 +89,23 @@ test("CurseForge mock: key isolation, permissions and integrity", async () => {
   assert.equal(downloads, 2);
   assert.equal((await call(catalog({ key: "" }), path))[0], 400);
 });
+test("Geometry-only world0 ZIP uses settings in both stages", () => {
+  const files = {
+    "shaders/options.glsl": strToU8("#define GAIN 1.0 // [1.0 2.0]\n"),
+    "shaders/world0/gbuffers_terrain.vsh": strToU8(
+      '#include "/options.glsl"\nvoid main(){gl_Position=gl_Vertex*GAIN;}',
+    ),
+    "shaders/world0/gbuffers_terrain.fsh": strToU8(
+      '#include "/options.glsl"\nvoid main(){gl_FragColor=vec4(GAIN);}',
+    ),
+  };
+  const p = new ShaderPack(zipSync(files));
+  assert.deepEqual(p.stages, []);
+  for (const ext of [".vsh", ".fsh"])
+    assert.match(
+      p.source("gbuffers_terrain", { GAIN: "2.0" }, ext).code,
+      /2\.0/,
+    );
+  delete files["shaders/world0/gbuffers_terrain.vsh"];
+  assert.throws(() => new ShaderPack(zipSync(files)), /No fullscreen/);
+});

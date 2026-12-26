@@ -1,3 +1,4 @@
+import { Geometry } from "./geometry.ts";
 import * as T from "three";
 import { ShaderPack, type Settings } from "./pack.ts";
 export * from "./pack.ts";
@@ -12,6 +13,10 @@ type Pass = {
   targets: RT[];
 };
 export class IrisPipeline {
+  private geometry?: Geometry;
+  get stages() {
+    return [...(this.geometry?.stages ?? []), ...this.pack.stages];
+  }
   private base: RT;
   private normals: RT;
   private lights: RT;
@@ -40,6 +45,7 @@ export class IrisPipeline {
     private renderer: T.WebGLRenderer,
     readonly pack: ShaderPack,
     settings: Settings = {},
+    mode: "auto" | "geometry" | "post" = "auto",
   ) {
     const gl = renderer.getContext() as WebGL2RenderingContext;
     const type = renderer.extensions.has("EXT_color_buffer_float")
@@ -103,6 +109,20 @@ export class IrisPipeline {
         }
       this.passes.push({ stage, outputs, mat, targets });
     }
+    if (mode === "post" && !pack.stages.length)
+      throw Error("No post-processing stages");
+    if (mode === "geometry" && !pack.hasPair("gbuffers_terrain"))
+      throw Error("No terrain stage pair");
+    const shadow =
+      mode !== "post" &&
+      this.inputs.has("shadowtex0") &&
+      pack.hasPair("shadow");
+    const terrain =
+      pack.hasPair("gbuffers_terrain") &&
+      (mode === "geometry" || !pack.stages.length || shadow);
+    if (shadow || terrain) {
+      this.geometry = new Geometry(pack, settings, shadow, terrain);
+    }
   }
   async loadNoise() {
     if (!this.pack.noise) return;
@@ -144,7 +164,7 @@ export class IrisPipeline {
             h *
             this.passes.reduce(
               (n, p) => n + p.outputs.length * p.targets.length,
-              0,
+              1 + (this.geometry?.handTarget?.textures.length ?? 0),
             ) >
           64000000
         )
@@ -165,23 +185,14 @@ export class IrisPipeline {
             );
           }
       }
-      r.setRenderTarget(this.base);
-      r.render(scene, camera);
-      const buffers = new Map(this.history);
-      buffers.set(0, this.base.texture);
-      for (const [id, target, mat] of [
-        [1, this.normals, this.normal],
-        [2, this.lights, this.light],
-      ] as const) {
-        if (!this.inputs.has("colortex" + id) || buffers.has(id)) continue;
-        scene.overrideMaterial = mat;
-        scene.background = null;
-        r.setRenderTarget(target);
-        r.render(scene, camera);
-        buffers.set(id, target.texture);
-      }
+      camera.updateMatrixWorld();
       const state: Record<string, any> = {
-        fogColor: scene.fog?.color,
+        fogColor: scene.fog?.color ?? new T.Color(),
+        playerLookVector: camera.getWorldDirection(new T.Vector3()),
+        heldBlockLightValue: 0,
+        moonPhase: 0,
+        nightVision: 0,
+        isEyeInWater: 0,
         renderDistance: camera.far,
         gbufferPreviousProjection: this.first
           ? camera.projectionMatrix
@@ -218,6 +229,31 @@ export class IrisPipeline {
           g.getProgramInfoLog(p) ||
           "GLSL link error";
       };
+      if (this.geometry) {
+        this.geometry.draw(r, scene, camera, this.base, state);
+        const err = this.first ? gl.getError() : 0;
+        if (error || err)
+          throw Error("Geometry: " + (error || "WebGL error " + err));
+      } else {
+        r.setRenderTarget(this.base);
+        r.render(scene, camera);
+      }
+      const buffers = new Map(this.history);
+      buffers.set(0, this.base.texture);
+      this.geometry?.hand.forEach((id, i) =>
+        buffers.set(id, this.geometry!.handTarget!.textures[i + 1]),
+      );
+      for (const [id, target, mat] of [
+        [1, this.normals, this.normal],
+        [2, this.lights, this.light],
+      ] as const) {
+        if (!this.inputs.has("colortex" + id) || buffers.has(id)) continue;
+        scene.overrideMaterial = mat;
+        scene.background = null;
+        r.setRenderTarget(target);
+        r.render(scene, camera);
+        buffers.set(id, target.texture);
+      }
       for (const { stage, outputs, mat, targets } of this.passes) {
         const target = targets[this.frame % targets.length];
         for (const [key, u] of Object.entries(mat.uniforms)) {
@@ -261,6 +297,7 @@ export class IrisPipeline {
     }
   }
   dispose() {
+    this.geometry?.dispose();
     for (const p of this.passes) {
       p.mat.dispose();
       p.targets.forEach((t) => t.dispose());

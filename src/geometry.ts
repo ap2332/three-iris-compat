@@ -1,0 +1,282 @@
+import * as T from "three";
+import type { ShaderPack, Settings } from "./pack.ts";
+const precision =
+  "precision highp float; precision highp int; precision highp sampler2D;\n";
+function convert(code: string, vertex: boolean) {
+  const floats = new Set(
+    [...code.matchAll(/\bfloat\s+(\w+)/g)].map((m) => m[1]),
+  );
+  return code
+    .replace(
+      /\b(\w+)(\s*(?:==|!=|[-+*/])\s*)(\d+)\b(?!\.)/g,
+      (expr, v, op, n) => (floats.has(v) ? expr + ".0" : expr),
+    )
+    .replace(/(?<![\w.])(\d+)(\s*[-+*/]\s*)(\w+)/g, (expr, n, op, v) =>
+      floats.has(v) ? n + ".0" + op + v : expr,
+    )
+    .replace(/\bvarying\b/g, vertex ? "out" : "in")
+    .replace(/\battribute\b/g, "in")
+    .replace(/\btexture\b(?!\s*\()/g, "irisAlbedo")
+    .replace(/\btexture2D\b/g, "texture")
+    .replace(/\bsmoothstep\(\s*(\d+)\s*,\s*(\d+\.\d+)/g, "smoothstep($1.0,$2")
+    .replace(/(\d+\.\d+\s*\/\s*)(\d+)\b(?!\.)/g, "$1$2.0")
+    .replace(/(?<![\w.])(\d+)(\s*-\s*[a-zA-Z_]\w*\s*\)\s*\+)/g, "$1.0$2");
+}
+function program(pack: ShaderPack, stage: string, options: Settings) {
+  const v = pack.source(stage, options, ".vsh"),
+    f = pack.source(stage, options);
+  const vert = convert(v.code, true)
+    .replace(/gl_TextureMatrix\s*\[[01]\]/g, "mat4(1.)")
+    .replace(
+      /\bftransform\s*\(\s*\)/g,
+      "(gl_ModelViewProjectionMatrix * gl_Vertex)",
+    );
+  let frag = convert(f.code, false).replace(
+    /gl_FragColor|gl_FragData\s*\[\s*(\d+)\s*\]/g,
+    (_, i) => "irisTarget" + (i ?? 0),
+  );
+  if (stage === "shadow" && !/\bout\s+vec4|irisTarget/.test(frag))
+    frag =
+      "layout(location=0) out vec4 irisDepthOnly;\n" +
+      frag.replace(
+        /void\s+main\s*\([^)]*\)\s*\{/,
+        "void main(){irisDepthOnly=vec4(0.);",
+      );
+  f.outputs.forEach((_, i) => {
+    if (frag.includes("irisTarget" + i))
+      frag = `layout(location=${i}) out vec4 irisTarget${i};\n` + frag;
+  });
+  return { vert, frag, outputs: f.outputs };
+}
+function solid() {
+  const t = new T.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+  t.needsUpdate = true;
+  return t;
+}
+export class Geometry {
+  private programs = new Map<string, ReturnType<typeof program>>();
+  private materials = new Map<string, T.RawShaderMaterial>();
+  private white = solid();
+  private lamp = solid();
+  private sun = new T.OrthographicCamera(-42, 42, 42, -42, 0.1, 200);
+  private shadow?: T.WebGLRenderTarget;
+  handTarget?: T.WebGLRenderTarget;
+  readonly hand: number[] = [];
+  readonly stages: string[] = [];
+  constructor(
+    pack: ShaderPack,
+    options: Settings,
+    shadow: boolean,
+    terrain: boolean,
+  ) {
+    if (terrain) {
+      const t = program(pack, "gbuffers_terrain", options);
+      if (t.outputs.join() != "0")
+        throw Error("Terrain requires single colortex0");
+      this.programs.set("gbuffers_terrain", t);
+      this.stages.push("gbuffers_terrain");
+      if (pack.hasPair("gbuffers_hand")) {
+        const h = program(pack, "gbuffers_hand", options);
+        if (h.outputs[0] !== 0 || h.outputs.length > 4)
+          throw Error("Unsupported hand MRT");
+        this.hand = h.outputs.slice(1);
+        this.handTarget = new T.WebGLRenderTarget(1, 1, {
+          count: h.outputs.length,
+        });
+        this.programs.set("gbuffers_hand", h);
+      }
+    }
+    if (shadow) {
+      this.programs.set("shadow", program(pack, "shadow", options));
+      this.stages.unshift("shadow");
+      this.shadow = new T.WebGLRenderTarget(2048, 2048, {
+        depthTexture: new T.DepthTexture(2048, 2048),
+      });
+    }
+  }
+  private material(mesh: T.Mesh, stage: string, state: Record<string, any>) {
+    const source = mesh.material as T.MeshStandardMaterial,
+      inst = mesh as T.InstancedMesh;
+    const key = [
+      stage,
+      source.uuid,
+      !!inst.isInstancedMesh,
+      !!inst.instanceColor,
+      !!mesh.geometry.attributes.color,
+    ].join(":");
+    let m = this.materials.get(key);
+    if (!m) {
+      const { vert, frag } = this.programs.get(stage)!;
+      const uniforms: Record<string, T.IUniform> = Object.create(null);
+      for (const [, name] of (vert + "\n" + frag).matchAll(
+        /\buniform\s+\w+\s+(\w+)\s*;/g,
+      ))
+        uniforms[name] = { value: null };
+      uniforms.irisTint = { value: source.color };
+      uniforms.irisEye = { value: state.cameraPosition };
+      const vertexShader =
+        precision +
+        `in vec3 position,normal; in vec2 uv;
+ uniform mat4 modelMatrix,viewMatrix,projectionMatrix;
+ uniform vec3 irisEye,irisTint;
+ ${inst.isInstancedMesh ? "in mat4 instanceMatrix;" : ""}
+ ${inst.instanceColor ? "in vec3 instanceColor;" : ""}
+ ${mesh.geometry.attributes.color ? "in vec3 color;" : ""}
+ #define irisModel (modelMatrix ${inst.isInstancedMesh ? "*instanceMatrix" : ""})
+ #define gl_Vertex vec4((irisModel*vec4(position,1.)).xyz-irisEye,1.)
+ #define gl_ModelViewMatrix mat4(mat3(viewMatrix))
+ #define gl_ModelViewProjectionMatrix (projectionMatrix*gl_ModelViewMatrix)
+ #define gl_ProjectionMatrix projectionMatrix
+ #define gl_Color vec4(irisTint ${inst.instanceColor ? "*instanceColor" : ""} ${mesh.geometry.attributes.color ? "*color" : ""},1.)
+ #define gl_MultiTexCoord0 vec4(uv,0.,1.)
+ #define gl_MultiTexCoord1 vec4(0.,1.,0.,1.)
+ ` +
+        vert;
+      // GLSL ES reserves gl_ identifiers even for macro definitions.
+      m = new T.RawShaderMaterial({
+        vertexShader: vertexShader.replace(
+          /\bgl_(Vertex|ModelViewMatrix|ModelViewProjectionMatrix|ProjectionMatrix|Color|MultiTexCoord[01])\b/g,
+          "iris_$1",
+        ),
+        fragmentShader: precision + frag,
+        glslVersion: T.GLSL3,
+        uniforms,
+        side: source.side,
+      });
+      this.materials.set(key, m);
+    }
+    const values = {
+      ...state,
+      irisEye: state.cameraPosition,
+      irisTint: source.color ?? new T.Color(),
+      irisAlbedo: source.map ?? this.white,
+      gtexture: source.map ?? this.white,
+      lightmap: state.lightmap ?? this.lamp,
+    };
+    for (const [name, u] of Object.entries(m.uniforms)) {
+      if (!Object.hasOwn(values, name))
+        throw Error(`${stage}: missing ${name}`);
+      u.value = values[name as keyof typeof values];
+    }
+    return m;
+  }
+  draw(
+    r: T.WebGLRenderer,
+    scene: T.Scene,
+    camera: T.PerspectiveCamera,
+    base: T.WebGLRenderTarget,
+    state: Record<string, any>,
+  ) {
+    const saved = new Map<T.Mesh, T.Material>(),
+      bg = scene.background;
+    const level = Math.round(
+      255 *
+        (0.16 +
+          0.84 * Math.max(0, Math.sin((state.worldTime * Math.PI) / 12000))),
+    );
+    if (this.lamp.image.data![0] !== level) {
+      this.lamp.image.data!.fill(level, 0, 3);
+      this.lamp.needsUpdate = true;
+    }
+    let sun: T.DirectionalLight | undefined;
+    scene.traverseVisible((obj) => {
+      if (obj instanceof T.DirectionalLight) sun = obj;
+      if (
+        obj instanceof T.Mesh &&
+        !Array.isArray(obj.material) &&
+        !obj.material.isShaderMaterial &&
+        !obj.material.transparent &&
+        !(obj instanceof T.SkinnedMesh) &&
+        obj.userData.irisStage !== false
+      )
+        saved.set(obj, obj.material);
+    });
+    try {
+      if (this.shadow) {
+        if (!sun) throw Error("shadow: missing directional light");
+        const c = this.sun;
+        c.position
+          .subVectors(
+            sun.getWorldPosition(new T.Vector3()),
+            sun.target.getWorldPosition(new T.Vector3()),
+          )
+          .setLength(90)
+          .add(camera.position);
+        c.lookAt(camera.position);
+        c.updateMatrixWorld();
+        state.shadowProjection = c.projectionMatrix;
+        state.shadowModelView = c.matrixWorldInverse;
+        state.shadowtex0 = this.shadow.depthTexture;
+        scene.background = null;
+        const hidden: T.Object3D[] = [];
+        try {
+          scene.traverseVisible((o) => {
+            if (
+              o instanceof T.Mesh &&
+              (!saved.has(o) || o.userData.irisStage === "gbuffers_hand")
+            )
+              hidden.push(o);
+          });
+          hidden.forEach((o) => (o.visible = false));
+          for (const [obj] of saved)
+            if (obj.visible)
+              obj.material = this.material(obj, "shadow", {
+                ...state,
+                cameraPosition: c.position,
+              });
+          r.setRenderTarget(this.shadow);
+          r.render(scene, c);
+        } finally {
+          hidden.forEach((o) => (o.visible = true));
+          scene.background = bg;
+        }
+      }
+      for (const [obj, original] of saved) {
+        obj.material = original;
+        const stage = obj.userData.irisStage ?? "gbuffers_terrain";
+        if (this.programs.has(stage) && stage.startsWith("gbuffers_"))
+          obj.material = this.material(obj, stage, state);
+      }
+      const hand = this.handTarget;
+      if (hand) {
+        hand.setSize(base.width, base.height);
+        const regular: T.Mesh[] = [],
+          arms: T.Mesh[] = [];
+        scene.traverseVisible((o) => {
+          if (o instanceof T.Mesh)
+            (o.userData.irisStage === "gbuffers_hand" ? arms : regular).push(o);
+        });
+        const oldAlpha = r.getClearAlpha();
+        try {
+          regular.forEach((o) => (o.visible = false));
+          scene.background = null;
+          r.setClearAlpha(0);
+          r.setRenderTarget(hand);
+          r.render(scene, camera);
+          regular.forEach((o) => (o.visible = true));
+          arms.forEach((o) => (o.visible = false));
+          scene.background = bg;
+          r.setClearAlpha(oldAlpha);
+          r.setRenderTarget(base);
+          r.render(scene, camera);
+        } finally {
+          r.setClearAlpha(oldAlpha);
+          [...regular, ...arms].forEach((o) => (o.visible = true));
+        }
+      } else {
+        r.setRenderTarget(base);
+        r.render(scene, camera);
+      }
+    } finally {
+      for (const [obj, original] of saved) obj.material = original;
+      scene.background = bg;
+    }
+  }
+  dispose() {
+    this.handTarget?.dispose();
+    this.white.dispose();
+    this.lamp.dispose();
+    this.shadow?.dispose();
+    for (const m of this.materials.values()) m.dispose();
+  }
+}

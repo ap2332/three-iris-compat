@@ -13,3 +13,5 @@ node --test test.mjs
 ```
 
 [API](GUIDE.md)
+
+[0.2.0 · 地形与阴影](GUIDE.md#geometry)
