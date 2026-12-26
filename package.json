@@ -1,0 +1,1 @@
+{"name":"three-iris-compat","version":"0.1.0","type":"module","exports":{".":"./src/index.ts","./catalog":"./catalog.mjs"},"peerDependencies":{"three":">=0.180.0"},"dependencies":{"@shaderfrog/glsl-parser":"^7.0.1","fflate":"^0.8.4"},"devDependencies":{"@types/three":"^0.188.0","typescript":"^7.1.2"}}

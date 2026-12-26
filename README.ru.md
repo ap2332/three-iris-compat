@@ -1,0 +1,15 @@
+# Three Iris Compat
+
+[English](README.md) · [繁體中文](README.zh-TW.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md) · [Deutsch](README.de.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Français](README.fr.md) · [Português](README.pt.md) · [Русский](README.ru.md) · [Italiano](README.it.md) · [Nederlands](README.nl.md)
+
+Открывайте только доверенные ZIP. Доступна часть постобработки Iris. Есть код, созданный ИИ. Сторонние лицензии могут требовать указания авторства.
+
+Node.js 24+ · WebGL 2 · Three.js r188
+
+```sh
+npm ci
+npx tsc
+node --test test.mjs
+```
+
+[API](GUIDE.md)
