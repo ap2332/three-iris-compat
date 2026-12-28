@@ -287,3 +287,7 @@ test("numeric fullscreen order and effective capabilities", () => {
   assert.equal(reasons["setup.csh"], "unsupported");
   assert.equal(reasons["shadow.gsh"], "unsupported");
 });
+test('dimension selection and a property-only switch',()=>{
+ const input=zipSync({'shaders/world-1/prepare.fsh':strToU8('/* DRAWBUFFERS:4 */ void main(){gl_FragColor=vec4(1.);}'),'shaders/world0/prepare2.fsh':strToU8('void main(){}'),'shaders/final.fsh':strToU8('void main(){}'),'shaders/config.glsl':strToU8('#define ENABLE\n'),'shaders/shaders.properties':strToU8('program.world-1/prepare.enabled=ENABLE')});
+ const pack=new ShaderPack(input,'en_US',-1);assert.deepEqual(pack.stages,['prepare','final']);assert.deepEqual(pack.source('prepare').outputs,[4]);assert.equal(pack.enabled('prepare',{ENABLE:'false'}),false);assert.deepEqual(new ShaderPack(input).stages,['prepare2','final']);
+});

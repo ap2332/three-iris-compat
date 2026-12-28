@@ -55,3 +55,10 @@ Run `node scan.mjs DIRECTORY` with Node 26 on trusted packs. Each JSON line cont
 `begin`, `shadowcomp` and `prepare` use separate full-screen targets. Shadow color uses the shadow resolution. Set `pipeline.onPass` to trace submitted groups. A frame and sequence identify each write. Numeric texture IDs identify storage, not content. Geometry groups report selected outputs, not individual draw calls. No readback is implied.
 
 For an opaque non-skinned mesh set `mesh.userData.iris = {category: "entity", entityId: 42}`. If no entity pair is active, the renderer tries textured_lit, textured and basic in order. Only color 0 or a matching terrain layout is supported. The WebGL backend does not run native compute, geometry or tessellation shaders.
+
+## Stage selection (0.6.1)
+
+The pack reader checks the selected world directory before the base directory.
+It also tracks Boolean switches used only by program conditions. Use `onPass`
+to check actual submissions. An inventory entry is not a submission.
+WebGL 2 does not execute native compute programs.

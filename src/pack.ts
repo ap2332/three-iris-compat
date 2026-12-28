@@ -29,7 +29,10 @@ export class ShaderPack {
   skipped: string[];
   images = new Map<string, Uint8Array>();
   noise?: Uint8Array;
-  constructor(input: Uint8Array, locale = "en_US") {
+  dimension: number;
+  constructor(input: Uint8Array, locale = "en_US", dimension = 0) {
+    if(!Number.isSafeInteger(dimension))throw Error("Invalid dimension");
+    this.dimension=dimension;
     if (input.length > 32 * 1024 ** 2) throw Error("ZIP over 32 MiB");
     let size = 0,
       count = 0;
@@ -88,6 +91,11 @@ export class ShaderPack {
         (m) => m[1],
       ),
     );
+    for (const [key, condition] of Object.entries(this.properties)) {
+      if (!/^program\..+\.enabled$/.test(key)) continue;
+      for (const token of condition.match(/[A-Za-z_]\w*/g) ?? [])
+        if (token !== "true" && token !== "false") toggles.add(token);
+    }
     for (const [, off, name, value, comment] of all.matchAll(declaration)) {
       const values = value
         ? comment
@@ -109,23 +117,22 @@ export class ShaderPack {
           label: this.labels["option." + name] || name,
         });
     }
-    const names = [...this.files.keys()].filter((k) =>
-      /^(?:world0\/)?[^/]+\.(fsh|csh)$/.test(k),
-    );
+    const prefix=`world${dimension}/`;
+    const names = [...this.files.keys()].filter(k=>/^[^/]+\.(fsh|csh)$/.test(k.replace(prefix,""))&&(!k.includes("/")||k.startsWith(prefix)));
     this.stages = [
       ...new Set(
         names
           .filter((k) =>
-            /^(world0\/)?((begin|shadowcomp|prepare|composite|deferred)(?:[1-9]\d?)?|final)\.fsh$/.test(
-              k,
+            /^((begin|shadowcomp|prepare|composite|deferred)(?:[1-9]\d?)?|final)\.fsh$/.test(
+              k.replace(prefix,""),
             ),
           )
-          .map((k) => k.replace("world0/", "").slice(0, -4)),
+          .map((k) => k.replace(prefix, "").slice(0, -4)),
       ),
     ].sort((a, b) => rank(a) - rank(b));
     this.skipped = names.filter(
       (k) =>
-        !this.stages.includes(k.replace("world0/", "").slice(0, -4)) ||
+        !this.stages.includes(k.replace(prefix, "").slice(0, -4)) ||
         k.endsWith(".csh"),
     );
     if (!this.stages.length && !this.hasPair("gbuffers_terrain"))
@@ -188,10 +195,10 @@ export class ShaderPack {
       if (!m) return [];
       const [, dimension, program, stage] = m;
       const active = dimension
-        ? dimension === "world0"
-        : !this.files.has("world0/" + file);
+        ? dimension === `world${this.dimension}`
+        : !this.files.has(`world${this.dimension}/` + file);
       const enabled = active
-        ? this.condition(program.replace(/_[a-z]$/, ""), settings)
+        ? this.condition(stage === "csh" ? program.replace(/_[a-z]$/, "") : program, settings)
         : false;
       const reason =
         enabled === undefined
@@ -208,8 +215,8 @@ export class ShaderPack {
     return this.condition(stage, settings) ?? true;
   }
   condition(stage: string, settings: Settings = {}) {
-    const key = this.files.has("world0/" + stage + ".fsh")
-      ? "world0/" + stage
+    const key = this.files.has(`world${this.dimension}/` + stage + ".fsh")
+      ? `world${this.dimension}/` + stage
       : stage;
     const active = this.propertiesFor(settings);
     const condition =
@@ -238,7 +245,7 @@ export class ShaderPack {
   hasPair(stage: string) {
     return [".vsh", ".fsh"].every(
       (ext) =>
-        this.files.has(stage + ext) || this.files.has("world0/" + stage + ext),
+        this.files.has(stage + ext) || this.files.has(`world${this.dimension}/` + stage + ext),
     );
   }
   source(stage: string, settings: Settings = {}, ext = ".fsh") {
@@ -284,7 +291,7 @@ export class ShaderPack {
     const cached = this.cache.get(key);
     if (cached) return { ...cached, expand };
     const raw = expand(
-      this.files.has("world0/" + file) ? "world0/" + file : file,
+      this.files.has(`world${this.dimension}/` + file) ? `world${this.dimension}/` + file : file,
       [],
     );
     const src = raw
@@ -348,7 +355,7 @@ export class ShaderPack {
     if (/\bvarying\s+vec4\b/.test(code)) {
       const pair = stage + ".vsh",
         vertex = expand(
-          this.files.has("world0/" + pair) ? "world0/" + pair : pair,
+          this.files.has(`world${this.dimension}/` + pair) ? `world${this.dimension}/` + pair : pair,
           [],
         );
       code = code.replace(/\bvarying\s+vec4\s+(\w+)\s*;/g, (decl, name) => {
