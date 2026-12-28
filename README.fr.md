@@ -17,3 +17,5 @@ node --test test.mjs
 [0.2.0 · Terrain et ombres](GUIDE.md#geometry) · [0.3.0 · Eau et MRT](GUIDE.md#water)
 
 [0.4.0 · Tests d’exécution](GUIDE.md#runtime)
+
+[0.5.0 · Graphe de rendu et profondeur de la main](GUIDE.md#graph)

@@ -17,3 +17,5 @@ node --test test.mjs
 [0.2.0 · 地形と影](GUIDE.md#geometry) · [0.3.0 · 水面とMRT](GUIDE.md#water)
 
 [0.4.0 · 実行テスト](GUIDE.md#runtime)
+
+[0.5.0 · レンダーグラフと手の深度](GUIDE.md#graph)

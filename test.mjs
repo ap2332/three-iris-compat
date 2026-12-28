@@ -176,3 +176,71 @@ test("desktop GLSL promotions preserve scientific literals and defer uniforms", 
   assert.match(s, /4e-1 \* v/);
   assert.match(s, /main\(\)\{phase=clock/);
 });
+
+import { plan, skyClock } from "./src/graph.ts";
+const pass = (id, ...reads) => ({ stage: "composite", outputs: [id], reads });
+test("reuse only after last read, including aliases, current-frame writes and presentation", () => {
+  const slots = plan(
+    [pass(4), pass(0), pass(2, "gaux1"), pass(3), pass(1)],
+    [0],
+    false,
+  ).map((x) => x.slot);
+  assert.deepEqual(slots, [0, 1, 2, 0, 0]);
+  const frame = plan(
+    [pass(0, "colortex9"), pass(9), pass(9, "colortex9")],
+    [0],
+    false,
+  );
+  assert.deepEqual(
+    frame.map((x) => x.history),
+    [[], [], [9]],
+  );
+  const d = { ...pass(5), stage: "deferred" };
+  assert.notEqual(
+    plan([d, { ...d, outputs: [6] }, pass(0)], [0], true)[1].slot,
+    0,
+  );
+});
+test("world clock wraps at day boundaries", () => {
+  assert.equal(skyClock(6000).sunAngle, 0.25);
+  assert.equal(skyClock(18000).sunAngle, 0.75);
+  assert.equal(skyClock(-1).worldTime, 23999);
+  assert.equal(skyClock(24000).worldDay, 1);
+});
+test("conditional properties keep payloads and honor overrides", () => {
+  const p = new ShaderPack(
+    zipSync({
+      "shaders/shaders.properties": strToU8(
+        "#if QUALITY == -1\nprogram.shadow.enabled=false\n#elif QUALITY == 2\nuniform.float.q=QUALITY\n#endif",
+      ),
+      "shaders/final.fsh": strToU8(
+        "#define QUALITY 2 // [-1 2]\nvoid main(){}",
+      ),
+    }),
+  );
+  assert.equal(p.enabled("shadow"), true);
+  assert.equal(p.propertiesFor()["uniform.float.q"], "QUALITY");
+  assert.equal(p.enabled("shadow", { QUALITY: "-1" }), false);
+  assert.equal(p.enabled("shadow"), true);
+});
+import { scalarDefaults } from "./src/es.ts";
+test("desktop literal defaults keep false and zero and reject conflicting stages", () => {
+  const d = Object.create(null);
+  assert.equal(
+    scalarDefaults(
+      "uniform float fog=1e-2; uniform bool wet=false; uniform int count=0;",
+      d,
+    ),
+    "uniform float fog; uniform bool wet; uniform int count;",
+  );
+  assert.deepEqual({ ...d }, { fog: 0.01, wet: false, count: 0 });
+  assert.throws(
+    () => scalarDefaults("uniform float fog=1.;", d),
+    /Conflicting/,
+  );
+});
+test("LOD with nested UV and explicit numeric arguments", () => {
+  const input =
+    "vec4 f(int n,float w){return vec4(w);} void main(){vec4 a=f(1,2);vec4 b=textureLod(s,mix(uv,vec2(.5),t),0);}";
+  assert.match(promote(input), /f\(1,2\.0\).*t\),0\.0\)/);
+});

@@ -17,3 +17,5 @@ node --test test.mjs
 [0.2.0 · 地形与阴影](GUIDE.md#geometry) · [0.3.0 · 水面与多重渲染目标](GUIDE.md#water)
 
 [0.4.0 · 运行测试](GUIDE.md#runtime)
+
+[0.5.0 · 渲染图与手部深度](GUIDE.md#graph)

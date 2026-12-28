@@ -1,15 +1,16 @@
 import { Properties } from "./uniforms.ts";
-import { promote } from "./es.ts";
+import { promote, scalarDefaults } from "./es.ts";
 import { Layer, select } from "./layer.ts";
 import * as T from "three";
 import type { ShaderPack, Settings } from "./pack.ts";
 const precision =
-  "precision highp float; precision highp int; precision highp sampler2D;\n";
+  "precision highp float; precision highp int; precision highp sampler2D; precision highp sampler2DShadow;\n";
 function convert(code: string, vertex: boolean) {
   const floats = new Set(
     [...code.matchAll(/\bfloat\s+(\w+)/g)].map((m) => m[1]),
   );
   return promote(code)
+    .replace(/\bposition\b/g, "irisPackPosition")
     .replace(
       /\b(\w+)(\s*(?:==|!=|[-+*/])\s*)(\d+)\b(?!\.)/g,
       (expr, v, op, n) => (floats.has(v) ? expr + ".0" : expr),
@@ -22,6 +23,7 @@ function convert(code: string, vertex: boolean) {
     .replace(/\battribute\s+vec4\s+mc_Entity\s*;/g, "uniform vec4 mc_Entity;")
     .replace(/\battribute\b/g, "in")
     .replace(/\btexture\b(?!\s*\()/g, "irisAlbedo")
+    .replace(/\bshadow2D\b/g, "irisShadow")
     .replace(/\btexture2D\b/g, "texture")
     .replace(/\bsmoothstep\(\s*(\d+)\s*,\s*(\d+\.\d+)/g, "smoothstep($1.0,$2")
     .replace(/(\d+\.\d+\s*\/\s*)(\d+)\b(?!\.)/g, "$1$2.0")
@@ -33,20 +35,23 @@ function convert(code: string, vertex: boolean) {
 function program(pack: ShaderPack, stage: string, options: Settings) {
   const v = pack.source(stage, options, ".vsh"),
     f = pack.source(stage, options);
-  const vert = convert(v.code, true)
+  const defaults: Record<string, number | boolean> = Object.create(null);
+  const vert = convert(scalarDefaults(v.code, defaults), true)
+    .replace(/\buv\b/g, "irisPackUV")
     .replace(/\bnormal\b/g, "irisUserNormal")
     .replace(/gl_TextureMatrix\s*\[[01]\]/g, "mat4(1.)")
     .replace(
       /\bftransform\s*\(\s*\)/g,
       "(gl_ModelViewProjectionMatrix * gl_Vertex)",
     );
-  let frag = convert(f.code, false)
+  let frag = convert(scalarDefaults(f.code, defaults), false)
+    .replace(/\buv\b/g, "irisPackUV")
     .replace(/\bnormal\b/g, "irisUserNormal")
     .replace(
       /gl_FragColor|gl_FragData\s*\[\s*(\d+)\s*\]/g,
       (_, i) => "irisTarget" + (i ?? 0),
     );
-  if (stage === "shadow" && !/\bout\s+vec4|irisTarget/.test(frag))
+  if (stage === "shadow" && !/\bout\s+(?:vec[234]|float)|irisTarget/.test(frag))
     frag =
       "layout(location=0) out vec4 irisDepthOnly;\n" +
       frag.replace(
@@ -57,10 +62,14 @@ function program(pack: ShaderPack, stage: string, options: Settings) {
     if (frag.includes("irisTarget" + i))
       frag = `layout(location=${i}) out vec4 irisTarget${i};\n` + frag;
   });
-  return { vert, frag, outputs: f.outputs };
+  if (/\birisShadow\s*\(/.test(frag))
+    frag =
+      "vec4 irisShadow(highp sampler2DShadow s,vec3 p){return vec4(texture(s,p));}\n" +
+      frag;
+  return { vert, frag, defaults, outputs: f.outputs };
 }
-function solid() {
-  const t = new T.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+function solid(r = 255, g = 255, b = 255, a = 255) {
+  const t = new T.DataTexture(new Uint8Array([r, g, b, a]), 1, 1);
   t.needsUpdate = true;
   return t;
 }
@@ -73,10 +82,11 @@ export class Geometry {
   private waterID = 0;
   private white = solid();
   private lamp = solid();
+  private flat = solid(128, 128, 255);
+  private matte = solid(0, 0, 0, 0);
   private sun = new T.OrthographicCamera(-42, 42, 42, -42, 0.1, 200);
   private shadow?: T.WebGLRenderTarget;
-  handTarget?: T.WebGLRenderTarget;
-  readonly hand: number[] = [];
+  hand?: Layer;
   readonly stages: string[] = [];
   constructor(
     pack: ShaderPack,
@@ -87,7 +97,7 @@ export class Geometry {
     type: T.TextureDataType,
     limit: number,
   ) {
-    this.props = new Properties(pack.properties);
+    this.props = new Properties(pack.propertiesFor(options));
     const blocks = pack.files.get("block.properties") ?? "";
     const waterMatch = blocks.match(
       /^\s*block\.(\d+)\s*=\s*(?:[^#\n]*?\s)?(?:minecraft:)?water(?:\s|$)/m,
@@ -109,12 +119,7 @@ export class Geometry {
         pack.enabled("gbuffers_hand", options)
       ) {
         const h = program(pack, "gbuffers_hand", options);
-        if (h.outputs[0] !== 0 || h.outputs.length > 4)
-          throw Error("Unsupported hand MRT");
-        this.hand = h.outputs.slice(1);
-        this.handTarget = new T.WebGLRenderTarget(1, 1, {
-          count: h.outputs.length,
-        });
+        this.hand = new Layer(h.outputs, type, limit);
         this.programs.set("gbuffers_hand", h);
       }
     }
@@ -140,13 +145,19 @@ export class Geometry {
     let m = this.materials.get(key);
     if (!m) {
       const { vert, frag } = this.programs.get(stage)!;
+      const uses = new Set(
+        (vert + "\n" + frag)
+          .replace(/\buniform\s+\w+\s+[^;{}]+;/g, "")
+          .match(/\b\w+\b/g),
+      );
       const uniforms: Record<string, T.IUniform> = Object.create(null);
       for (const [, names] of (vert + "\n" + frag).matchAll(
         /\buniform\s+\w+\s+([^;{}]+);/g,
       ))
         for (const part of names.split(",")) {
           const name = part.trim();
-          if (/^\w+$/.test(name)) uniforms[name] = { value: null };
+          if (uses.has(name) && /^\w+$/.test(name))
+            uniforms[name] = { value: null };
         }
       uniforms.irisTint = { value: source.color };
       uniforms.irisEye = { value: state.cameraPosition };
@@ -185,8 +196,14 @@ export class Geometry {
       });
       this.materials.set(key, m);
     }
+    const image = source.map?.image as
+      { width: number; height: number } | undefined;
     const values = {
+      ...this.programs.get(stage)!.defaults,
       ...state,
+      renderStage:
+        stage === "gbuffers_hand" ? 16 : stage === "gbuffers_water" ? 17 : 8,
+      atlasSize: new T.Vector2(image?.width ?? 1, image?.height ?? 1),
       mc_Entity: new T.Vector4(
         mesh.userData.irisBlockId ??
           (stage === "gbuffers_water" ? this.waterID : 0),
@@ -197,17 +214,19 @@ export class Geometry {
       irisEye: state.cameraPosition,
       irisTint: source.color ?? new T.Color(),
       irisAlbedo: source.map ?? this.white,
-      normals: source.normalMap ?? state.normals,
+      alphaTestRef: source.alphaTest,
+      normals: source.normalMap ?? state.normals ?? this.flat,
       specular:
         (source as T.MeshPhysicalMaterial).specularIntensityMap ??
-        state.specular,
+        state.specular ??
+        this.matte,
       tex: source.map ?? this.white,
       gcolor:
-        stage === "gbuffers_terrain"
-          ? (source.map ?? this.white)
-          : state.gcolor,
+        stage !== "gbuffers_water" ? (source.map ?? this.white) : state.gcolor,
       gtexture: source.map ?? this.white,
       lightmap: state.lightmap ?? this.lamp,
+      ...state.irisImages?.gbuffers,
+      ...(stage === "shadow" ? state.irisImages?.shadow : {}),
     };
     for (const [name, u] of Object.entries(m.uniforms)) {
       if (
@@ -228,13 +247,17 @@ export class Geometry {
   ) {
     const saved = new Map<T.Mesh, T.Material>(),
       bg = scene.background;
+    const arms = new Set<T.Object3D>();
     const terrainMeshes = new Set<T.Object3D>(),
       waterMeshes = new Set<T.Object3D>();
     const drawOpaque = () => {
       r.setRenderTarget(base);
       select(
         scene,
-        (o) => !waterMeshes.has(o) && (!this.terrain || !terrainMeshes.has(o)),
+        (o) =>
+          !arms.has(o) &&
+          !waterMeshes.has(o) &&
+          (!this.terrain || !terrainMeshes.has(o)),
         () => r.render(scene, camera),
       );
       this.terrain?.render(
@@ -285,7 +308,7 @@ export class Geometry {
     state.upPosition = new T.Vector3(0, 1, 0)
       .transformDirection(camera.matrixWorldInverse)
       .multiplyScalar(100);
-    this.props.apply(state);
+    if (!this.shadow) this.props.apply(state);
     try {
       if (this.shadow) {
         if (!sun) throw Error("shadow: missing directional light");
@@ -303,7 +326,15 @@ export class Geometry {
         state.shadowProjectionInverse = c.projectionMatrixInverse;
         state.shadowModelViewInverse = c.matrixWorld;
         state.shadowModelView = c.matrixWorldInverse;
+        if (
+          [...this.programs.values()].some((p) =>
+            /sampler2DShadow\s+shadowtex/.test(p.frag),
+          )
+        )
+          this.shadow.depthTexture!.compareFunction = T.LessEqualCompare;
         state.shadowtex1 = state.shadowtex0 = this.shadow.depthTexture;
+        state.shadowcolor0 = state.shadowcolor = this.shadow.texture;
+        this.props.apply(state);
         scene.background = null;
         const hidden: T.Object3D[] = [];
         try {
@@ -337,37 +368,25 @@ export class Geometry {
           obj.userData.irisStage === "gbuffers_water" || !obj.userData.irisStage
             ? "gbuffers_terrain"
             : obj.userData.irisStage;
+        if (this.hand && stage === "gbuffers_hand") arms.add(obj);
         if (stage === "gbuffers_terrain") terrainMeshes.add(obj);
         if (this.programs.has(stage) && stage.startsWith("gbuffers_"))
           obj.material = this.material(obj, stage, state);
       }
-      const hand = this.handTarget;
-      if (hand) {
-        hand.setSize(base.width, base.height);
-        const regular: T.Mesh[] = [],
-          arms: T.Mesh[] = [];
-        scene.traverseVisible((o) => {
-          if (o instanceof T.Mesh)
-            (o.userData.irisStage === "gbuffers_hand" ? arms : regular).push(o);
-        });
-        const oldAlpha = r.getClearAlpha();
-        try {
-          regular.forEach((o) => (o.visible = false));
-          scene.background = null;
-          r.setClearAlpha(0);
-          r.setRenderTarget(hand);
-          r.render(scene, camera);
-          regular.forEach((o) => (o.visible = true));
-          arms.forEach((o) => (o.visible = false));
-          scene.background = bg;
-          r.setClearAlpha(oldAlpha);
-          drawOpaque();
-        } finally {
-          r.setClearAlpha(oldAlpha);
-          [...regular, ...arms].forEach((o) => (o.visible = true));
-        }
-      } else {
-        drawOpaque();
+      drawOpaque();
+      if (this.hand) {
+        const buffers = new Map([[0, base.texture]]);
+        this.terrain?.outputs.forEach((id, i) =>
+          buffers.set(id, this.terrain!.target.textures[i]),
+        );
+        this.hand.render(
+          r,
+          scene,
+          camera,
+          this.terrain?.target ?? base,
+          buffers,
+          (o) => arms.has(o),
+        );
       }
     } finally {
       for (const [obj, original] of saved) obj.material = original;
@@ -407,7 +426,7 @@ export class Geometry {
         r,
         scene,
         camera,
-        this.terrain?.target ?? base,
+        this.hand?.target ?? this.terrain?.target ?? base,
         buffers,
         (o) => o instanceof T.Mesh && saved.has(o),
       );
@@ -419,9 +438,11 @@ export class Geometry {
   dispose() {
     this.terrain?.dispose();
     this.water?.dispose();
-    this.handTarget?.dispose();
+    this.hand?.dispose();
     this.white.dispose();
     this.lamp.dispose();
+    this.matte.dispose();
+    this.flat.dispose();
     this.shadow?.dispose();
     for (const m of this.materials.values()) m.dispose();
   }

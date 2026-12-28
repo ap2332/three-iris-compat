@@ -1,4 +1,4 @@
-import { promote } from "./es.ts";
+import { promote, scalarDefaults } from "./es.ts";
 import { unzipSync, strFromU8 } from "fflate";
 import preprocess, { expression } from "./macros.ts";
 export type Settings = Record<string, string>;
@@ -27,6 +27,7 @@ export class ShaderPack {
   labels: Settings;
   stages: string[];
   skipped: string[];
+  images = new Map<string, Uint8Array>();
   noise?: Uint8Array;
   constructor(input: Uint8Array, locale = "en_US") {
     if (input.length > 32 * 1024 ** 2) throw Error("ZIP over 32 MiB");
@@ -65,6 +66,17 @@ export class ShaderPack {
     };
     const noise = this.properties["texture.noise"];
     if (noise) this.noise = entries[root + noise.replace(/^\//, "")];
+    for (const [key, path] of Object.entries(this.properties)) {
+      if (
+        !/^texture\.(gbuffers|shadow|deferred|composite|final)\.\w+$/.test(
+          key,
+        ) ||
+        !path.endsWith(".png")
+      )
+        continue;
+      const data = entries[root + path.replace(/^\//, "")];
+      if (data) this.images.set(key, data);
+    }
     const all = [...this.files]
       .filter(([k]) => /\.(glsl|fsh|vsh|h)$/.test(k))
       .map((x) => x[1])
@@ -133,13 +145,45 @@ export class ShaderPack {
     }
     return out;
   }
+  private active?: { key: string; values: Settings };
+  // Preserve property payloads literally. Only expand macros on directive lines.
+  propertiesFor(settings: Settings = {}) {
+    const key = JSON.stringify(settings);
+    if (this.active?.key === key) return this.active.values;
+    const raw = this.files.get("shaders.properties") ?? "";
+    if (!/^\s*#if(?:def|ndef)?\b/m.test(raw)) return this.properties;
+    const lines = raw.replace(/\\\n/g, " ").split("\n");
+    const prefix = [
+      "#define MC_VERSION 12104",
+      "#define MC_RENDER_QUALITY 1.0",
+    ];
+    for (const [name, option] of this.options) {
+      const v = Object.hasOwn(settings, name) ? settings[name] : option.initial;
+      if (!option.values.includes(v)) throw Error("Invalid setting " + name);
+      if (v !== "false")
+        prefix.push("#define " + name + " " + (v === "true" ? "1" : v));
+    }
+    const directives = lines.map((line, i) =>
+      /^\s*#(?:if|ifdef|ifndef|else|elif|endif|define|undef)\b/.test(line)
+        ? line
+        : String(i),
+    );
+    const selected = preprocess([...prefix, ...directives].join("\n"))
+      .split("\n")
+      .filter((x) => /^\d+$/.test(x))
+      .map((i) => lines[+i]);
+    const values = props(selected.join("\n"));
+    this.active = { key, values };
+    return values;
+  }
   enabled(stage: string, settings: Settings = {}) {
     const key = this.files.has("world0/" + stage + ".fsh")
       ? "world0/" + stage
       : stage;
+    const active = this.propertiesFor(settings);
     const condition =
-      this.properties["program." + key + ".enabled"] ??
-      this.properties["program." + stage + ".enabled"];
+      active["program." + key + ".enabled"] ??
+      active["program." + stage + ".enabled"];
     if (!condition) return true;
     let unknown = false;
     const text = condition.replace(/\b[A-Za-z_]\w*\b/g, (k) => {
@@ -219,7 +263,37 @@ export class ShaderPack {
         (_, kind, ids) => `\nIRIS_${kind}_${ids.replace(/\s/g, "")}\n`,
       );
     let code = preprocess(
-      "#define MC_VERSION 12104\n#define MC_RENDER_QUALITY 1.0\n" + src + "\n",
+      [
+        "NONE",
+        "SKY",
+        "SUNSET",
+        "CUSTOM_SKY",
+        "SUN",
+        "MOON",
+        "STARS",
+        "VOID",
+        "TERRAIN_SOLID",
+        "TERRAIN_CUTOUT_MIPPED",
+        "TERRAIN_CUTOUT",
+        "ENTITIES",
+        "BLOCK_ENTITIES",
+        "DESTROY",
+        "OUTLINE",
+        "DEBUG",
+        "HAND_SOLID",
+        "TERRAIN_TRANSLUCENT",
+        "TRIPWIRE",
+        "PARTICLES",
+        "CLOUDS",
+        "RAIN_SNOW",
+        "WORLD_BORDER",
+        "HAND_TRANSLUCENT",
+      ]
+        .map((n, i) => "#define MC_RENDER_STAGE_" + n + " " + i + "\n")
+        .join("") +
+        "#define MC_HAND_DEPTH 0.125\n#define MC_VERSION 12104\n#define MC_RENDER_QUALITY 1.0\n" +
+        src +
+        "\n",
     );
     let outputs = [0];
     code = code.replace(
@@ -238,7 +312,8 @@ export class ShaderPack {
   }
   program(stage: string, settings: Settings = {}) {
     let { code, outputs, expand } = this.source(stage, settings);
-    code = promote(code);
+    const defaults: Record<string, number | boolean> = Object.create(null);
+    code = promote(scalarDefaults(code, defaults));
     if (/\bvarying\s+vec4\b/.test(code)) {
       const pair = stage + ".vsh",
         vertex = expand(
@@ -251,11 +326,14 @@ export class ShaderPack {
       });
     }
     let vertexShader: string | undefined;
-    if (/\bflat\s+(?:in|varying)\s+/.test(code) && this.hasPair(stage)) {
+    if (
+      /\b(?:flat\s+(?:in|varying)\s+|varying\s+vec3\b)/.test(code) &&
+      this.hasPair(stage)
+    ) {
       const v = this.source(stage, settings, ".vsh").code;
       vertexShader =
         "precision highp float; precision highp int; in vec3 position; in vec2 uv;\n" +
-        promote(v)
+        promote(scalarDefaults(v, defaults))
           .replace(/\bvarying\b/g, "out")
           .replace(/\bgl_Vertex\b/g, "vec4(uv,0.,1.)")
           .replace(/\bgl_MultiTexCoord0\b/g, "vec4(uv,0.,1.)")
@@ -326,15 +404,33 @@ export class ShaderPack {
       (whole, fn, k, n) =>
         floats.has(k) ? fn + "(" + k + "," + n + ".0)" : whole,
     );
+    const intUniforms = new Set(
+      [...code.matchAll(/\buniform\s+int\s+(\w+)/g)].map((m) => m[1]),
+    );
+    code = code.replace(/\b(\w+)(\s*[<>]=?\s*\d+\.\d+)/g, (all, id, op) =>
+      intUniforms.has(id) ? "float(" + id + ")" + op : all,
+    );
     let header =
       "precision highp float; precision highp int; precision highp sampler2D;\n";
+    header += "precision highp sampler2DShadow;\n";
+    if (/\bshadow2D\s*\(/.test(code)) {
+      header +=
+        "vec4 irisShadow(sampler2DShadow s,vec3 p){return vec4(texture(s,p));}\n";
+      code = code.replace(/\bshadow2D\b/g, "irisShadow");
+    }
     if (!vertexShader) header += "in vec2 irisUV;\n";
     for (const name of uv) header += `#define ${name} irisUV\n`;
     outputs.forEach((id, i) => {
       if (code.includes("irisOut" + i))
         header += `layout(location=${i}) out vec4 irisOut${i};\n`;
     });
-    return { stage, outputs, vertexShader, fragmentShader: header + code };
+    return {
+      stage,
+      outputs,
+      defaults,
+      vertexShader,
+      fragmentShader: header + code,
+    };
   }
 }
 function rank(n: string) {

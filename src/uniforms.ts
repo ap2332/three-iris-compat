@@ -3,6 +3,8 @@ import type { Settings } from "./pack.ts";
 type Read = (name: string) => number;
 type Scalar = (read: Read) => number;
 const functions = new Map<string, (...args: number[]) => number>([
+  ["in", (n, ...args) => +args.includes(n)],
+  ["between", (n, a, b) => +(a <= n && n <= b)],
   ["abs", Math.abs],
   ["floor", Math.floor],
   ["ceil", Math.ceil],
@@ -164,7 +166,10 @@ export class Properties {
       );
       if (!m) continue;
       try {
-        this.programs.set(m[3], compile(value, m[2], this.smooth));
+        this.programs.set(
+          m[3],
+          compile(value.replace(/;\s*$/, ""), m[2], this.smooth),
+        );
         if (m[1] === "uniform") this.names.push(m[3]);
       } catch {
         /* Leave unsupported values unbound. */

@@ -1,3 +1,4 @@
+import { attachment, plan, skyClock, biomeIds } from "./graph.ts";
 import { Geometry } from "./geometry.ts";
 import * as T from "three";
 import { ShaderPack, type Settings } from "./pack.ts";
@@ -7,10 +8,12 @@ in vec3 position; out vec2 irisUV;
 void main(){irisUV=position.xy*.5+.5;gl_Position=vec4(position.xy,0.,1.);}`;
 type RT = T.WebGLRenderTarget;
 type Pass = {
+  defaults: Record<string, number | boolean>;
   stage: string;
   outputs: number[];
   mat: T.RawShaderMaterial;
   targets: RT[];
+  history: number[];
 };
 export class IrisPipeline {
   private geometry?: Geometry;
@@ -26,6 +29,7 @@ export class IrisPipeline {
         .filter((k) => !k.startsWith("deferred")),
     ];
   }
+  readonly declaredClears = new Map<number, RT>();
   private base: RT;
   private normals: RT;
   private lights: RT;
@@ -73,12 +77,13 @@ export class IrisPipeline {
     this.normals = new T.WebGLRenderTarget();
     this.lights = new T.WebGLRenderTarget();
     this.quad.frustumCulled = false;
-    let total = 0;
+
     for (const k of pack.stages) {
       if (!pack.enabled(k, settings)) continue;
       const {
         stage,
         outputs,
+        defaults,
         fragmentShader,
         vertexShader: custom,
       } = pack.program(k, settings);
@@ -117,7 +122,7 @@ export class IrisPipeline {
       const shaders = (custom ?? "") + fragment;
       if (
         outputs.length > gl.getParameter(gl.MAX_DRAW_BUFFERS) ||
-        (total += outputs.length) > 24
+        outputs.length > gl.getParameter(gl.MAX_COLOR_ATTACHMENTS)
       )
         throw Error("MRT budget exceeded");
       const uniforms: Record<string, T.IUniform> = Object.create(null);
@@ -142,21 +147,14 @@ export class IrisPipeline {
       });
       if (fragment.includes("uniform sampler2D irisFocus;"))
         uniforms.irisFocus = { value: null };
-      const targets = [
-        new T.WebGLRenderTarget(1, 1, {
-          count: outputs.length,
-          type,
-          depthBuffer: false,
-        }),
-      ];
-      if (outputs.some((i) => i !== 0 && this.inputs.has("colortex" + i)))
-        targets.push(targets[0].clone());
-      for (const rt of targets)
-        for (const tex of rt.textures) {
-          tex.generateMipmaps = true;
-          tex.minFilter = T.LinearMipMapLinearFilter;
-        }
-      this.passes.push({ stage, outputs, mat, targets });
+      this.passes.push({
+        stage,
+        defaults,
+        outputs,
+        mat,
+        targets: [],
+        history: [],
+      });
     }
     if (mode === "post" && !this.passes.length)
       throw Error("No post-processing stages");
@@ -170,7 +168,11 @@ export class IrisPipeline {
           (k) =>
             pack.hasPair(k) &&
             pack.enabled(k, settings) &&
-            /\bshadowtex[01]\b/.test(pack.source(k, settings).code),
+            [".vsh", ".fsh"].some((ext) =>
+              /\bshadow(?:tex[01]|ModelView|Projection|color[01])\b/.test(
+                pack.source(k, settings, ext).code,
+              ),
+            ),
         )) &&
       pack.enabled("shadow", settings) &&
       pack.hasPair("shadow");
@@ -199,8 +201,117 @@ export class IrisPipeline {
         ),
       );
     }
+    // Shaderpacks can put format metadata in block comments. Only allocate requested,
+    // explicitly declared color planes with a known zero-clear policy and no active writer.
+    const written = new Set([
+      0,
+      1,
+      2,
+      ...(this.geometry?.terrain?.outputs ?? []),
+      ...(this.geometry?.hand?.outputs ?? []),
+      ...(this.geometry?.water?.outputs ?? []),
+      ...this.passes.flatMap((p) => p.outputs),
+    ]);
+    const metadata = [...pack.files]
+      .filter(([key]) => /\.(?:glsl|fsh)$/.test(key))
+      .map(
+        ([, v]) =>
+          v
+            .match(
+              /const\s+\w+\s+colortex\d+(?:Format|Clear|ClearColor)\s*=\s*[^;\n]+;/g,
+            )
+            ?.join("\n") ?? "",
+      )
+      .join("\n");
+    for (const key of this.inputs) {
+      const id = attachment(key);
+      if (id === undefined || id > 15 || written.has(id)) continue;
+      const name = "colortex" + id;
+      if (
+        !new RegExp(
+          "const\\s+int\\s+" + name + "Format\\s*=\\s*RGB(A)?8\\s*;",
+        ).test(metadata) ||
+        new RegExp(name + "Clear(?:Color|\\s*=\\s*false)").test(metadata)
+      )
+        continue;
+      this.declaredClears.set(
+        id,
+        new T.WebGLRenderTarget(1, 1, { depthBuffer: false }),
+      );
+      written.add(id);
+    }
+    const pool = new Map<number, RT>();
+    const layout = plan(
+      this.passes.map((p) => ({ ...p, reads: Object.keys(p.mat.uniforms) })),
+      [
+        0,
+        ...(this.geometry?.terrain?.outputs ?? []),
+        ...(this.geometry?.hand?.outputs ?? []),
+      ],
+      !!water,
+    );
+    this.passes.forEach((p, i) => {
+      const { slot, history } = layout[i];
+      p.history = history;
+      const create = () => {
+        const rt = new T.WebGLRenderTarget(1, 1, {
+          count: p.outputs.length,
+          type,
+          depthBuffer: false,
+        });
+        for (const tex of rt.textures) {
+          tex.generateMipmaps = true;
+          tex.minFilter = T.LinearMipMapLinearFilter;
+        }
+        return rt;
+      };
+      if (slot < 0) p.targets = [create(), create()];
+      else {
+        if (!pool.has(slot)) pool.set(slot, create());
+        p.targets = [pool.get(slot)!];
+      }
+    });
   }
+  private get pool() {
+    return new Set(this.passes.flatMap((p) => p.targets));
+  }
+  get attachmentStats() {
+    return {
+      logical: this.passes.reduce((n, p) => n + p.outputs.length, 0),
+      physical: [...this.pool].reduce((n, t) => n + t.textures.length, 0),
+    };
+  }
+  private images: Record<string, Record<string, T.Texture>> =
+    Object.create(null);
+  private decoded = new Map<Uint8Array, T.Texture>();
   async loadNoise() {
+    let pixels = 0;
+    for (const [key, data] of this.pack.images) {
+      const [, group, name] = key.split(".");
+      let tex = this.decoded.get(data);
+      if (!tex) {
+        const hdr = new DataView(data.buffer, data.byteOffset, data.byteLength);
+        const w = hdr.getUint32(16),
+          h = hdr.getUint32(20);
+        if (
+          hdr.getUint32(0) !== 0x89504e47 ||
+          hdr.getUint32(12) !== 0x49484452 ||
+          w > 4096 ||
+          h > 4096 ||
+          (pixels += w * h) > 16777216
+        )
+          throw Error("Pack image budget exceeded");
+        const img = await createImageBitmap(
+          new Blob([data.slice()], { type: "image/png" }),
+          { colorSpaceConversion: "none", premultiplyAlpha: "none" },
+        );
+        tex = new T.Texture(img);
+        tex.wrapS = tex.wrapT = T.RepeatWrapping;
+        tex.needsUpdate = true;
+        this.decoded.set(data, tex);
+      }
+      (this.images[group] ??= Object.create(null))[name] = tex;
+    }
     if (!this.pack.noise) return;
     const img = await createImageBitmap(
       new Blob([this.pack.noise.slice()], { type: "image/png" }),
@@ -238,13 +349,12 @@ export class IrisPipeline {
         if (
           w *
             h *
-            this.passes.reduce(
-              (n, p) => n + p.outputs.length * p.targets.length,
-              1 +
-                (this.geometry?.terrain?.outputs.length ?? 0) +
-                (this.geometry?.water?.outputs.length ?? 0) +
-                (this.geometry?.handTarget?.textures.length ?? 0),
-            ) >
+            (this.attachmentStats.physical +
+              this.declaredClears.size +
+              3 +
+              (this.geometry?.terrain?.outputs.length ?? 0) +
+              (this.geometry?.water?.outputs.length ?? 0) +
+              (this.geometry?.hand?.outputs.length ?? 0)) >
           64000000
         )
           throw Error("Framebuffer budget exceeded");
@@ -252,15 +362,29 @@ export class IrisPipeline {
           this.base,
           this.normals,
           this.lights,
-          ...this.passes.flatMap((p) => p.targets),
+          ...this.pool,
+          ...this.declaredClears.values(),
         ])
           rt.setSize(w, h);
-        for (const { outputs, targets } of this.passes)
+        const color = r.getClearColor(new T.Color()),
+          alpha = r.getClearAlpha();
+        try {
+          r.setClearColor(0, 0);
+          for (const rt of this.declaredClears.values()) {
+            r.setRenderTarget(rt);
+            r.clear(true, false, false);
+          }
+        } finally {
+          r.setClearColor(color, alpha);
+        }
+        for (const { outputs, targets, history } of this.passes)
           if (targets.length > 1) {
-            r.setRenderTarget(targets[1]);
+            r.setRenderTarget(targets[1 - (this.frame % 2)]);
             r.clear();
-            outputs.forEach((id, i) =>
-              this.history.set(id, targets[1].textures[i]),
+            outputs.forEach(
+              (id, i) =>
+                history.includes(id) &&
+                this.history.set(id, targets[1 - (this.frame % 2)].textures[i]),
             );
           }
       }
@@ -273,7 +397,41 @@ export class IrisPipeline {
         blindness: 0,
         darknessFactor: 0,
         darknessLightFactor: 0,
-        worldDay: 0,
+        ...biomeIds,
+        pi: Math.PI,
+        biome_precipitation: 1,
+        eyePosition: camera.position,
+        thunderStrength: 0,
+        lightningBoltPosition: new T.Vector4(0, 0, 0, 0),
+        bedrockLevel: -64,
+        rainfall: 0.4,
+        temperature: 0.8,
+        renderStage: 0,
+        irisImages: this.images,
+        playerMood: 0,
+        lightningFlash: 0,
+        hideGUI: false,
+        relativeEyePosition: new T.Vector3(0, 1.62, 0),
+        playerBodyVector: camera
+          .getWorldDirection(new T.Vector3())
+          .setY(0)
+          .normalize(),
+        biome: 1,
+        biome_temperature: 0.8,
+        biome_rainfall: 0.4,
+        playerHealth: 20,
+        playerMaxHealth: 20,
+        playerHunger: 20,
+        playerMaxHunger: 20,
+        playerAir: 300,
+        playerMaxAir: 300,
+        isSneaking: false,
+        isSprinting: false,
+        isSwimming: false,
+        isInvisible: false,
+        isBurning: false,
+        isOnGround: true,
+        isSpectator: false,
         eyeAltitude: camera.position.y,
         eyeBrightness: new T.Vector2(0, 240),
         cameraPositionFract: camera.position
@@ -319,7 +477,7 @@ export class IrisPipeline {
         aspectRatio: w / h,
         near: camera.near,
         far: camera.far,
-        worldTime,
+        ...skyClock(worldTime),
         frameCounter: this.frame,
         frameTimeCounter: time,
         frameTime: this.first ? 1 / 60 : Math.max(0, time - this.lastTime),
@@ -347,6 +505,7 @@ export class IrisPipeline {
         r.render(scene, camera);
       }
       const buffers = new Map(this.history);
+      for (const [id, rt] of this.declaredClears) buffers.set(id, rt.texture);
       buffers.set(0, this.base.texture);
       const terrainLayer = this.geometry?.terrain;
       if (terrainLayer) {
@@ -358,9 +517,13 @@ export class IrisPipeline {
           state.depthtex2 =
             terrainLayer.target.depthTexture;
       }
-      this.geometry?.hand.forEach((id, i) =>
-        buffers.set(id, this.geometry!.handTarget!.textures[i + 1]),
-      );
+      if (this.geometry?.hand) {
+        const hand = this.geometry.hand;
+        hand.outputs.forEach((id, i) =>
+          buffers.set(id, hand.target.textures[i]),
+        );
+        state.depthtex0 = state.depthtex1 = hand.target.depthTexture;
+      }
       for (const [id, target, mat] of [
         [1, this.normals, this.normal],
         [2, this.lights, this.light],
@@ -382,7 +545,8 @@ export class IrisPipeline {
         const err = this.first ? gl.getError() : 0;
         if (error || err) throw Error("Water: " + (error || err));
       };
-      for (const { stage, outputs, mat, targets } of this.passes) {
+      for (const { stage, defaults, outputs, mat, targets, history } of this
+        .passes) {
         if (!stage.startsWith("deferred")) water();
         if (this.focus && mat.uniforms.irisFocus && !state.irisFocus) {
           const { targets: focus, mat: m } = this.focus,
@@ -403,16 +567,12 @@ export class IrisPipeline {
         }
         const target = targets[this.frame % targets.length];
         for (const [key, u] of Object.entries(mat.uniforms)) {
-          const m = /^colortex(\d+)$/.exec(key);
-          const id = m
-            ? Number(m[1])
-            : (
-                { gcolor: 0, gaux1: 4, gaux2: 5, gaux3: 6, gaux4: 7 } as Record<
-                  string,
-                  number
-                >
-              )[key];
-          u.value = id === undefined ? state[key] : buffers.get(id);
+          const id = attachment(key);
+          u.value =
+            this.images[stage.replace(/\d+$/, "")]?.[key] ??
+            (id === undefined
+              ? (state[key] ?? defaults[key])
+              : buffers.get(id));
           if (u.value === undefined) throw Error(`${stage}: missing ${key}`);
         }
         this.quad.material = mat;
@@ -423,7 +583,7 @@ export class IrisPipeline {
           throw Error(stage + ": " + (error || "WebGL error"));
         outputs.forEach((id, i) => {
           buffers.set(id, target.textures[i]);
-          if (targets.length > 1) this.history.set(id, target.textures[i]);
+          if (history.includes(id)) this.history.set(id, target.textures[i]);
         });
       }
       water();
@@ -445,13 +605,19 @@ export class IrisPipeline {
     }
   }
   dispose() {
+    for (const tex of this.decoded.values()) {
+      (tex.image as ImageBitmap).close();
+      tex.dispose();
+    }
+    this.decoded.clear();
     this.focus?.targets.forEach((t) => t.dispose());
     this.focus?.mat.dispose();
     this.geometry?.dispose();
     for (const p of this.passes) {
       p.mat.dispose();
-      p.targets.forEach((t) => t.dispose());
     }
+    this.declaredClears.forEach((t) => t.dispose());
+    this.pool.forEach((t) => t.dispose());
     if (this.noise.image instanceof ImageBitmap) this.noise.image.close();
     for (const item of [
       this.normal,

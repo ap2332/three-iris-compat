@@ -37,3 +37,13 @@ Version 0.4.0 adds a bounded macro scanner. It handles nested `#if`, `#elif`, `#
 Geometry mode resolves a subset of `variable.*` and `uniform.*` arithmetic, vectors, matrix elements, conditional values and time smoothing. Unsupported functions and cycles leave values unbound. Smoothing is approximate. The runtime uses a directional light and one opaque shadow map for both shadow samplers. It can read a simple water ID from `block.properties`. Set `mesh.userData.irisBlockId` to override the ID. It does not evaluate all block conditions.
 
 A fragment with flat inputs can use its ZIP vertex pair. The runtime converts some scalar literals, vector operations and global initializers for GLSL ES. This is not a type checker. For `centerDepthSmooth`, the GPU filters the center depth into two alternating 1×1 float targets. This requires `EXT_color_buffer_float`. It uses a one-second half-life. The main thread still creates and links WebGL programs. Limit loaded shaders to trusted sources.
+
+## Graph
+
+Version 0.5.0 adds a WebGL 2 attachment pool. The planner tracks each write to a color plane. It keeps an MRT group until the last reader finishes. It retains deferred inputs for water. It reserves two targets for passes that supply data to the next frame. Read `pipeline.attachmentStats` to compare logical post-process outputs with physical color textures. This count excludes geometry, depth, mip levels and auxiliary textures. It is not a VRAM measurement.
+
+Set `mesh.userData.irisStage = "gbuffers_hand"` to draw a solid hand if the pack has a matching program. The terrain depth goes to `depthtex2`. The hand pass updates `depthtex1`. Water updates `depthtex0`. Without these passes, some depth inputs share a texture. The host supplies the mesh. The runtime does not generate a hand.
+
+Call `await pipeline.loadNoise()` before the first draw to load supported pack PNG files. The loader accepts selected stage bindings. It cannot supply missing game assets. Literal scalar uniform defaults apply when no host value is available. Conflicting defaults cause an error. The world clock uses 24000 ticks per day. Biome IDs and render stages are bridge values, not a complete Minecraft registry.
+
+The GLSL ES conversion uses syntax patterns, not full scope or type analysis. Overloads, images, mixed shadow comparison modes and custom buffer formats remain limitations. Run `node --test test.mjs` and `npx tsc --noEmit` to check the CPU tests and types. The preview does not implement all Iris programs.
