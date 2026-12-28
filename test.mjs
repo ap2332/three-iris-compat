@@ -244,3 +244,46 @@ test("LOD with nested UV and explicit numeric arguments", () => {
     "vec4 f(int n,float w){return vec4(w);} void main(){vec4 a=f(1,2);vec4 b=textureLod(s,mix(uv,vec2(.5),t),0);}";
   assert.match(promote(input), /f\(1,2\.0\).*t\),0\.0\)/);
 });
+test("numeric fullscreen order and effective capabilities", () => {
+  const files = Object.fromEntries(
+    [
+      "prepare99",
+      "prepare10",
+      "prepare2",
+      "prepare1",
+      "prepare",
+      "begin",
+      "shadowcomp",
+      "final",
+      "final1",
+      "prepare100",
+    ].map((k) => ["shaders/" + k + ".fsh", strToU8("void main(){}")]),
+  );
+  const pack = new ShaderPack(
+    zipSync({
+      ...files,
+      "shaders/shaders.properties": strToU8(
+        "program.prepare1.enabled=false\nprogram.prepare2.enabled=UNKNOWN",
+      ),
+      "shaders/setup.csh": strToU8(""),
+      "shaders/shadow.gsh": strToU8(""),
+    }),
+  );
+  assert.deepEqual(pack.stages, [
+    "begin",
+    "shadowcomp",
+    "prepare",
+    "prepare1",
+    "prepare2",
+    "prepare10",
+    "prepare99",
+    "final",
+  ]);
+  const reasons = Object.fromEntries(
+    pack.inventory().map((p) => [p.file, p.reason]),
+  );
+  assert.equal(reasons["prepare1.fsh"], "disabled");
+  assert.equal(reasons["prepare2.fsh"], "unknown");
+  assert.equal(reasons["setup.csh"], "unsupported");
+  assert.equal(reasons["shadow.gsh"], "unsupported");
+});

@@ -1,3 +1,4 @@
+import { Properties } from "./uniforms.ts";
 import { attachment, plan, skyClock, biomeIds } from "./graph.ts";
 import { Geometry } from "./geometry.ts";
 import * as T from "three";
@@ -17,9 +18,23 @@ type Pass = {
 };
 export class IrisPipeline {
   private geometry?: Geometry;
+  // Optional submission trace. Texture ids identify physical reuse; frame and sequence identify versions.
+  onPass?: (event: {
+    frame: number;
+    sequence: number;
+    program: string;
+    reads: Record<string, number>;
+    writes: Record<string, number>;
+  }) => void;
+  private props: Properties;
+  private early: Pass[] = [];
   get stages() {
+    const names = this.early.map((p) => p.stage);
     return [
-      ...(this.geometry?.stages ?? []),
+      ...names.filter((k) => k.startsWith("begin")),
+      ...(this.geometry?.stages.filter((k) => k === "shadow") ?? []),
+      ...names.filter((k) => !k.startsWith("begin")),
+      ...(this.geometry?.stages.filter((k) => k !== "shadow") ?? []),
       ...this.passes
         .map((p) => p.stage)
         .filter((k) => k.startsWith("deferred")),
@@ -61,7 +76,15 @@ export class IrisPipeline {
     readonly pack: ShaderPack,
     settings: Settings = {},
     mode: "auto" | "geometry" | "post" = "auto",
+    strict = false,
   ) {
+    if (strict) {
+      const issue = pack
+        .inventory(settings)
+        .find((x) => x.reason === "unknown" || x.reason === "unsupported");
+      if (issue) throw Error(issue.reason + ": " + issue.file);
+    }
+    this.props = new Properties(pack.propertiesFor(settings));
     const gl = renderer.getContext() as WebGL2RenderingContext;
     const type = renderer.extensions.has("EXT_color_buffer_float")
       ? T.HalfFloatType
@@ -156,13 +179,25 @@ export class IrisPipeline {
         history: [],
       });
     }
+    this.early = this.passes.filter((p) =>
+      /^(begin|prepare|shadowcomp)/.test(p.stage),
+    );
+    this.passes = this.passes.filter((p) => !this.early.includes(p));
+    if (
+      mode === "post" &&
+      this.early.some((p) => p.stage.startsWith("shadowcomp"))
+    )
+      throw Error("shadowcomp needs geometry mode");
     if (mode === "post" && !this.passes.length)
       throw Error("No post-processing stages");
     if (mode === "geometry" && !pack.hasPair("gbuffers_terrain"))
       throw Error("No terrain stage pair");
     const shadow =
       mode !== "post" &&
-      (this.inputs.has("shadowtex0") ||
+      (this.early.some((p) => p.stage.startsWith("shadowcomp")) ||
+        this.inputs.has("shadowcolor0") ||
+        this.inputs.has("shadowcolor") ||
+        this.inputs.has("shadowtex0") ||
         this.inputs.has("shadowtex1") ||
         ["gbuffers_terrain", "gbuffers_water"].some(
           (k) =>
@@ -176,6 +211,18 @@ export class IrisPipeline {
         )) &&
       pack.enabled("shadow", settings) &&
       pack.hasPair("shadow");
+    if (!shadow && this.early.some((p) => p.stage.startsWith("shadowcomp")))
+      throw Error("shadowcomp needs shadow pair");
+    for (const p of this.early) {
+      const n = p.stage.startsWith("shadowcomp") ? 2048 : 1;
+      p.targets = [
+        new T.WebGLRenderTarget(n, n, {
+          count: p.outputs.length,
+          type,
+          depthBuffer: false,
+        }),
+      ];
+    }
     const multi =
       mode === "auto" &&
       pack.hasPair("gbuffers_terrain") &&
@@ -210,6 +257,9 @@ export class IrisPipeline {
       ...(this.geometry?.terrain?.outputs ?? []),
       ...(this.geometry?.hand?.outputs ?? []),
       ...(this.geometry?.water?.outputs ?? []),
+      ...this.early
+        .filter((p) => !p.stage.startsWith("shadowcomp"))
+        .flatMap((p) => p.outputs),
       ...this.passes.flatMap((p) => p.outputs),
     ]);
     const metadata = [...pack.files]
@@ -350,6 +400,7 @@ export class IrisPipeline {
           w *
             h *
             (this.attachmentStats.physical +
+              this.early.reduce((n, p) => n + p.outputs.length, 0) +
               this.declaredClears.size +
               3 +
               (this.geometry?.terrain?.outputs.length ?? 0) +
@@ -362,6 +413,9 @@ export class IrisPipeline {
           this.base,
           this.normals,
           this.lights,
+          ...this.early
+            .filter((p) => !p.stage.startsWith("shadowcomp"))
+            .flatMap((p) => p.targets),
           ...this.pool,
           ...this.declaredClears.values(),
         ])
@@ -495,59 +549,29 @@ export class IrisPipeline {
           g.getProgramInfoLog(p) ||
           "GLSL link error";
       };
-      if (this.geometry) {
-        this.geometry.draw(r, scene, camera, this.base, state);
-        const err = this.first ? gl.getError() : 0;
-        if (error || err)
-          throw Error("Geometry: " + (error || "WebGL error " + err));
-      } else {
-        r.setRenderTarget(this.base);
-        r.render(scene, camera);
-      }
+      let sequence = 0;
+      const trace = (
+        program: string,
+        reads: Record<string, number>,
+        writes: Record<string, number>,
+      ) =>
+        this.onPass?.({
+          frame: this.frame,
+          sequence: sequence++,
+          program,
+          reads,
+          writes,
+        });
       const buffers = new Map(this.history);
       for (const [id, rt] of this.declaredClears) buffers.set(id, rt.texture);
-      buffers.set(0, this.base.texture);
-      const terrainLayer = this.geometry?.terrain;
-      if (terrainLayer) {
-        terrainLayer.outputs.forEach((id, i) =>
-          buffers.set(id, terrainLayer.target.textures[i]),
-        );
-        state.depthtex0 =
-          state.depthtex1 =
-          state.depthtex2 =
-            terrainLayer.target.depthTexture;
-      }
-      if (this.geometry?.hand) {
-        const hand = this.geometry.hand;
-        hand.outputs.forEach((id, i) =>
-          buffers.set(id, hand.target.textures[i]),
-        );
-        state.depthtex0 = state.depthtex1 = hand.target.depthTexture;
-      }
-      for (const [id, target, mat] of [
-        [1, this.normals, this.normal],
-        [2, this.lights, this.light],
-      ] as const) {
-        if (!this.inputs.has("colortex" + id) || buffers.has(id)) continue;
-        scene.overrideMaterial = mat;
-        scene.background = null;
-        r.setRenderTarget(target);
-        r.render(scene, camera);
-        buffers.set(id, target.texture);
-      }
-      scene.background = bg;
-      scene.overrideMaterial = override;
-      let pending = !!this.geometry?.water;
-      const water = () => {
-        if (!pending) return;
-        pending = false;
-        this.geometry!.drawWater(r, scene, camera, this.base, buffers, state);
-        const err = this.first ? gl.getError() : 0;
-        if (error || err) throw Error("Water: " + (error || err));
-      };
-      for (const { stage, defaults, outputs, mat, targets, history } of this
-        .passes) {
-        if (!stage.startsWith("deferred")) water();
+      const run = ({
+        stage,
+        defaults,
+        outputs,
+        mat,
+        targets,
+        history,
+      }: Pass) => {
         if (this.focus && mat.uniforms.irisFocus && !state.irisFocus) {
           const { targets: focus, mat: m } = this.focus,
             idx = this.frame % 2;
@@ -581,10 +605,108 @@ export class IrisPipeline {
         const glError = this.first ? gl.getError() : 0;
         if (error || glError !== gl.NO_ERROR)
           throw Error(stage + ": " + (error || "WebGL error"));
+        if (this.onPass) {
+          const reads: Record<string, number> = {},
+            writes: Record<string, number> = {};
+          for (const [name, u] of Object.entries(mat.uniforms))
+            if (u.value?.isTexture) reads[name] = u.value.id;
+          outputs.forEach(
+            (id, i) =>
+              (writes[
+                (stage.startsWith("shadowcomp") ? "shadowcolor" : "colortex") +
+                  id
+              ] = target.textures[i].id),
+          );
+          trace(stage, reads, writes);
+        }
         outputs.forEach((id, i) => {
-          buffers.set(id, target.textures[i]);
+          if (stage.startsWith("shadowcomp")) {
+            state["shadowcolor" + id] = target.textures[i];
+            if (!id) state.shadowcolor = target.textures[i];
+          } else buffers.set(id, target.textures[i]);
           if (history.includes(id)) this.history.set(id, target.textures[i]);
         });
+      };
+      const early = (group: string) => {
+        for (const p of this.early) if (p.stage.startsWith(group)) run(p);
+        for (const [id, t] of buffers) {
+          state["colortex" + id] = t;
+          if (id >= 4 && id <= 7) state["gaux" + (id - 3)] = t;
+        }
+      };
+      if (!this.geometry || this.early.some((p) => p.stage.startsWith("begin")))
+        this.props.apply(state);
+      early("begin");
+      const afterShadow = () => {
+        if (this.onPass && state.shadowcolor0)
+          trace("shadow", {}, { shadowcolor0: state.shadowcolor0.id });
+        early("shadowcomp");
+        early("prepare");
+      };
+      if (this.geometry) {
+        this.geometry.draw(r, scene, camera, this.base, state, afterShadow);
+        const err = this.first ? gl.getError() : 0;
+        if (error || err)
+          throw Error("Geometry: " + (error || "WebGL error " + err));
+      } else {
+        afterShadow();
+        r.setRenderTarget(this.base);
+        r.render(scene, camera);
+      }
+      buffers.set(0, this.base.texture);
+      const terrainLayer = this.geometry?.terrain;
+      if (terrainLayer) {
+        terrainLayer.outputs.forEach((id, i) =>
+          buffers.set(id, terrainLayer.target.textures[i]),
+        );
+        state.depthtex0 =
+          state.depthtex1 =
+          state.depthtex2 =
+            terrainLayer.target.depthTexture;
+      }
+      if (this.geometry?.hand) {
+        const hand = this.geometry.hand;
+        hand.outputs.forEach((id, i) =>
+          buffers.set(id, hand.target.textures[i]),
+        );
+        state.depthtex0 = state.depthtex1 = hand.target.depthTexture;
+      }
+      for (const [id, target, mat] of [
+        [1, this.normals, this.normal],
+        [2, this.lights, this.light],
+      ] as const) {
+        if (!this.inputs.has("colortex" + id) || buffers.has(id)) continue;
+        scene.overrideMaterial = mat;
+        scene.background = null;
+        r.setRenderTarget(target);
+        r.render(scene, camera);
+        buffers.set(id, target.texture);
+      }
+      scene.background = bg;
+      scene.overrideMaterial = override;
+      if (this.onPass) trace("opaque", {}, { colortex0: buffers.get(0)!.id });
+      let pending = !!this.geometry?.water;
+      const water = () => {
+        if (!pending) return;
+        pending = false;
+        this.geometry!.drawWater(r, scene, camera, this.base, buffers, state);
+        const err = this.first ? gl.getError() : 0;
+        if (this.onPass)
+          trace(
+            "gbuffers_water",
+            {},
+            Object.fromEntries(
+              this.geometry!.water!.outputs.map((id) => [
+                "colortex" + id,
+                buffers.get(id)!.id,
+              ]),
+            ),
+          );
+        if (error || err) throw Error("Water: " + (error || err));
+      };
+      for (const p of this.passes) {
+        if (!p.stage.startsWith("deferred")) water();
+        run(p);
       }
       water();
       this.display.map = buffers.get(0)!;
@@ -613,6 +735,10 @@ export class IrisPipeline {
     this.focus?.targets.forEach((t) => t.dispose());
     this.focus?.mat.dispose();
     this.geometry?.dispose();
+    for (const p of this.early) {
+      p.targets[0].dispose();
+      p.mat.dispose();
+    }
     for (const p of this.passes) {
       p.mat.dispose();
     }

@@ -34,6 +34,20 @@ export function promote(code: string) {
     (all, left, id) =>
       ints.has(id) && !floats.has(id) ? left + "float(" + id + ")" : all,
   );
+  code = code.replace(
+    /(\(\s*(\w+)\s*[-+]\s*(\w+)\s*\)\s*\/\s*)([A-Za-z_]\w*)\b(?!\s*[.(\[])/g,
+    (all, left, a, b, id) =>
+      vectors.has(a) &&
+      vectors.has(b) &&
+      !ints.has(a) &&
+      !ints.has(b) &&
+      ints.has(id) &&
+      !floats.has(id) &&
+      !vectors.has(id) &&
+      new RegExp("\\bint\\s+" + id + "\\b").test(code)
+        ? left + "float(" + id + ")"
+        : all,
+  );
   const integral = new Map(
     [...code.matchAll(/\b(int|ivec[234])\s+(\w+)/g)].map((m) => [m[2], m[1]]),
   );

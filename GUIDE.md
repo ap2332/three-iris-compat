@@ -47,3 +47,11 @@ Set `mesh.userData.irisStage = "gbuffers_hand"` to draw a solid hand if the pack
 Call `await pipeline.loadNoise()` before the first draw to load supported pack PNG files. The loader accepts selected stage bindings. It cannot supply missing game assets. Literal scalar uniform defaults apply when no host value is available. Conflicting defaults cause an error. The world clock uses 24000 ticks per day. Biome IDs and render stages are bridge values, not a complete Minecraft registry.
 
 The GLSL ES conversion uses syntax patterns, not full scope or type analysis. Overloads, images, mixed shadow comparison modes and custom buffer formats remain limitations. Run `node --test test.mjs` and `npx tsc --noEmit` to check the CPU tests and types. The preview does not implement all Iris programs.
+
+## Early passes and inspection (0.6.0)
+
+Run `node scan.mjs DIRECTORY` with Node 26 on trusted packs. Each JSON line contains the archive hash, dimension, settings and program files. `discovered` does not imply compilation. The optional fifth `IrisPipeline` argument rejects unknown conditions and unavailable shader types before allocation. It does not check every resource feature. Render a candidate before replacing a live pipeline.
+
+`begin`, `shadowcomp` and `prepare` use separate full-screen targets. Shadow color uses the shadow resolution. Set `pipeline.onPass` to trace submitted groups. A frame and sequence identify each write. Numeric texture IDs identify storage, not content. Geometry groups report selected outputs, not individual draw calls. No readback is implied.
+
+For an opaque non-skinned mesh set `mesh.userData.iris = {category: "entity", entityId: 42}`. If no entity pair is active, the renderer tries textured_lit, textured and basic in order. Only color 0 or a matching terrain layout is supported. The WebGL backend does not run native compute, geometry or tessellation shaders.

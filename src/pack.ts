@@ -37,7 +37,9 @@ export class ShaderPack {
       filter(f) {
         if (
           !/(^|\/)shaders\//.test(f.name) ||
-          !/\.(glsl|fsh|vsh|csh|h|properties|lang|png)$/i.test(f.name)
+          !/\.(glsl|fsh|vsh|csh|gsh|tcs|tes|h|properties|lang|png)$/i.test(
+            f.name,
+          )
         )
           return false;
         if (
@@ -68,7 +70,7 @@ export class ShaderPack {
     if (noise) this.noise = entries[root + noise.replace(/^\//, "")];
     for (const [key, path] of Object.entries(this.properties)) {
       if (
-        !/^texture\.(gbuffers|shadow|deferred|composite|final)\.\w+$/.test(
+        !/^texture\.(gbuffers|begin|shadowcomp|prepare|shadow|deferred|composite|final)\.\w+$/.test(
           key,
         ) ||
         !path.endsWith(".png")
@@ -114,7 +116,9 @@ export class ShaderPack {
       ...new Set(
         names
           .filter((k) =>
-            /^(world0\/)?((composite|deferred)\d*|final)\.fsh$/.test(k),
+            /^(world0\/)?((begin|shadowcomp|prepare|composite|deferred)(?:[1-9]\d?)?|final)\.fsh$/.test(
+              k,
+            ),
           )
           .map((k) => k.replace("world0/", "").slice(0, -4)),
       ),
@@ -176,7 +180,34 @@ export class ShaderPack {
     this.active = { key, values };
     return values;
   }
+  inventory(settings: Settings = {}) {
+    return [...this.files.keys()].flatMap((file) => {
+      const m = /^(?:(world-?\d+)\/)?(\w+)\.(vsh|fsh|csh|gsh|tes|tcs)$/.exec(
+        file,
+      );
+      if (!m) return [];
+      const [, dimension, program, stage] = m;
+      const active = dimension
+        ? dimension === "world0"
+        : !this.files.has("world0/" + file);
+      const enabled = active
+        ? this.condition(program.replace(/_[a-z]$/, ""), settings)
+        : false;
+      const reason =
+        enabled === undefined
+          ? "unknown"
+          : !enabled
+            ? "disabled"
+            : !["vsh", "fsh"].includes(stage)
+              ? "unsupported"
+              : "discovered";
+      return [{ file, program, stage, reason }];
+    });
+  }
   enabled(stage: string, settings: Settings = {}) {
+    return this.condition(stage, settings) ?? true;
+  }
+  condition(stage: string, settings: Settings = {}) {
     const key = this.files.has("world0/" + stage + ".fsh")
       ? "world0/" + stage
       : stage;
@@ -201,7 +232,7 @@ export class ShaderPack {
       }
       return v === "true" ? "1" : v === "false" ? "0" : v;
     });
-    return unknown || expression(text);
+    return unknown ? undefined : expression(text);
   }
   cache = new Map<string, { code: string; outputs: number[] }>();
   hasPair(stage: string) {
@@ -334,6 +365,10 @@ export class ShaderPack {
       vertexShader =
         "precision highp float; precision highp int; in vec3 position; in vec2 uv;\n" +
         promote(scalarDefaults(v, defaults))
+          .replace(
+            /gl_ModelViewProjectionMatrix\s*\*\s*gl_Vertex\b/g,
+            "vec4(position,1.)",
+          )
           .replace(/\bvarying\b/g, "out")
           .replace(/\bgl_Vertex\b/g, "vec4(uv,0.,1.)")
           .replace(/\bgl_MultiTexCoord0\b/g, "vec4(uv,0.,1.)")
@@ -435,7 +470,15 @@ export class ShaderPack {
 }
 function rank(n: string) {
   return (
-    (n.startsWith("deferred") ? 0 : n.startsWith("composite") ? 1000 : 2000) +
+    100 *
+      [
+        "begin",
+        "shadowcomp",
+        "prepare",
+        "deferred",
+        "composite",
+        "final",
+      ].indexOf(n.replace(/\d+$/, "")) +
     Number(n.match(/\d+$/)?.[0] || 0)
   );
 }

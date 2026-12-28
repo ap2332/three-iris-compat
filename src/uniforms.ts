@@ -11,6 +11,8 @@ const functions = new Map<string, (...args: number[]) => number>([
   ["round", Math.round],
   ["sqrt", Math.sqrt],
   ["sin", Math.sin],
+  ["atan", Math.atan],
+  ["random", Math.random],
   ["cos", Math.cos],
   ["min", Math.min],
   ["max", Math.max],
@@ -75,6 +77,10 @@ function compile(
   }
   function args() {
     expect("(");
+    if (tokens[i] === ")") {
+      i++;
+      return [];
+    }
     const list = [parse()];
     while (tokens[i] === ",") {
       i++;

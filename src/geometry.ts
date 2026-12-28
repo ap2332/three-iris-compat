@@ -10,6 +10,7 @@ function convert(code: string, vertex: boolean) {
     [...code.matchAll(/\bfloat\s+(\w+)/g)].map((m) => m[1]),
   );
   return promote(code)
+    .replace(/\bgl_FogFragCoord\b/g, "irisFogCoord")
     .replace(/\bposition\b/g, "irisPackPosition")
     .replace(
       /\b(\w+)(\s*(?:==|!=|[-+*/])\s*)(\d+)\b(?!\.)/g,
@@ -21,6 +22,10 @@ function convert(code: string, vertex: boolean) {
     )
     .replace(/\bvarying\b/g, vertex ? "out" : "in")
     .replace(/\battribute\s+vec4\s+mc_Entity\s*;/g, "uniform vec4 mc_Entity;")
+    .replace(
+      /\battribute\s+int\s+(blockEntityId|entityId)\s*;/g,
+      "uniform int $1;",
+    )
     .replace(/\battribute\b/g, "in")
     .replace(/\btexture\b(?!\s*\()/g, "irisAlbedo")
     .replace(/\bshadow2D\b/g, "irisShadow")
@@ -36,7 +41,7 @@ function program(pack: ShaderPack, stage: string, options: Settings) {
   const v = pack.source(stage, options, ".vsh"),
     f = pack.source(stage, options);
   const defaults: Record<string, number | boolean> = Object.create(null);
-  const vert = convert(scalarDefaults(v.code, defaults), true)
+  let vert = convert(scalarDefaults(v.code, defaults), true)
     .replace(/\buv\b/g, "irisPackUV")
     .replace(/\bnormal\b/g, "irisUserNormal")
     .replace(/gl_TextureMatrix\s*\[[01]\]/g, "mat4(1.)")
@@ -51,6 +56,8 @@ function program(pack: ShaderPack, stage: string, options: Settings) {
       /gl_FragColor|gl_FragData\s*\[\s*(\d+)\s*\]/g,
       (_, i) => "irisTarget" + (i ?? 0),
     );
+  if (vert.includes("irisFogCoord")) vert = "out float irisFogCoord;\n" + vert;
+  if (frag.includes("irisFogCoord")) frag = "in float irisFogCoord;\n" + frag;
   if (stage === "shadow" && !/\bout\s+(?:vec[234]|float)|irisTarget/.test(frag))
     frag =
       "layout(location=0) out vec4 irisDepthOnly;\n" +
@@ -89,8 +96,8 @@ export class Geometry {
   hand?: Layer;
   readonly stages: string[] = [];
   constructor(
-    pack: ShaderPack,
-    options: Settings,
+    private pack: ShaderPack,
+    private options: Settings,
     shadow: boolean,
     terrain: boolean,
     water: boolean,
@@ -137,6 +144,9 @@ export class Geometry {
     const key = [
       stage,
       source.uuid,
+      mesh.userData.iris?.blockEntityId,
+      mesh.userData.irisEntityId,
+      mesh.userData.iris?.entityId,
       mesh.userData.irisBlockId,
       !!inst.isInstancedMesh,
       !!inst.instanceColor,
@@ -201,6 +211,12 @@ export class Geometry {
     const values = {
       ...this.programs.get(stage)!.defaults,
       ...state,
+      blockEntityId:
+        mesh.userData.iris?.blockEntityId ?? state.blockEntityId ?? 0,
+      entityId:
+        mesh.userData.iris?.entityId ??
+        mesh.userData.irisEntityId ??
+        state.entityId,
       renderStage:
         stage === "gbuffers_hand" ? 16 : stage === "gbuffers_water" ? 17 : 8,
       atlasSize: new T.Vector2(image?.width ?? 1, image?.height ?? 1),
@@ -244,6 +260,7 @@ export class Geometry {
     camera: T.PerspectiveCamera,
     base: T.WebGLRenderTarget,
     state: Record<string, any>,
+    afterShadow: () => void,
   ) {
     const saved = new Map<T.Mesh, T.Material>(),
       bg = scene.background;
@@ -361,13 +378,42 @@ export class Geometry {
           scene.background = bg;
         }
       }
+      afterShadow();
       for (const [obj, original] of saved) {
         obj.material = original;
         if (waterMeshes.has(obj)) continue;
-        const stage =
+        let stage =
           obj.userData.irisStage === "gbuffers_water" || !obj.userData.irisStage
             ? "gbuffers_terrain"
             : obj.userData.irisStage;
+        if (obj.userData.iris?.category === "entity")
+          stage = "gbuffers_entities";
+        const chain = [
+          "gbuffers_entities",
+          "gbuffers_textured_lit",
+          "gbuffers_textured",
+          "gbuffers_basic",
+        ];
+        if (chain.includes(stage)) {
+          const resolved = chain
+            .slice(chain.indexOf(stage))
+            .find(
+              (k) => this.pack.hasPair(k) && this.pack.enabled(k, this.options),
+            );
+          if (!resolved) throw Error(stage + ": no fallback pair");
+          stage = resolved;
+          if (!this.programs.has(stage)) {
+            const shader = program(this.pack, stage, this.options);
+            if (
+              shader.outputs.join() !== "0" &&
+              shader.outputs.join() !== this.terrain?.outputs.join()
+            )
+              throw Error(stage + ": incompatible MRT");
+            this.programs.set(stage, shader);
+          }
+          if (this.programs.get(stage)!.outputs.join() !== "0")
+            terrainMeshes.add(obj);
+        }
         if (this.hand && stage === "gbuffers_hand") arms.add(obj);
         if (stage === "gbuffers_terrain") terrainMeshes.add(obj);
         if (this.programs.has(stage) && stage.startsWith("gbuffers_"))
