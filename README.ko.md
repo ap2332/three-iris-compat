@@ -1,4 +1,4 @@
-# Three Iris Compat
+# ![2332's Three-Iris Compat Layer](docs/assets/2332s-three-iris-compat-layer.svg)
 
 [English](README.md) · [繁體中文](README.zh-TW.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md) · [Deutsch](README.de.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Français](README.fr.md) · [Português](README.pt.md) · [Русский](README.ru.md) · [Italiano](README.it.md) · [Nederlands](README.nl.md)
 
