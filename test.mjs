@@ -287,7 +287,81 @@ test("numeric fullscreen order and effective capabilities", () => {
   assert.equal(reasons["setup.csh"], "unsupported");
   assert.equal(reasons["shadow.gsh"], "unsupported");
 });
-test('dimension selection and a property-only switch',()=>{
- const input=zipSync({'shaders/world-1/prepare.fsh':strToU8('/* DRAWBUFFERS:4 */ void main(){gl_FragColor=vec4(1.);}'),'shaders/world0/prepare2.fsh':strToU8('void main(){}'),'shaders/final.fsh':strToU8('void main(){}'),'shaders/config.glsl':strToU8('#define ENABLE\n'),'shaders/shaders.properties':strToU8('program.world-1/prepare.enabled=ENABLE')});
- const pack=new ShaderPack(input,'en_US',-1);assert.deepEqual(pack.stages,['prepare','final']);assert.deepEqual(pack.source('prepare').outputs,[4]);assert.equal(pack.enabled('prepare',{ENABLE:'false'}),false);assert.deepEqual(new ShaderPack(input).stages,['prepare2','final']);
+test("dimension selection and a property-only switch", () => {
+  const input = zipSync({
+    "shaders/world-1/prepare.fsh": strToU8(
+      "/* DRAWBUFFERS:4 */ void main(){gl_FragColor=vec4(1.);}",
+    ),
+    "shaders/world0/prepare2.fsh": strToU8("void main(){}"),
+    "shaders/final.fsh": strToU8("void main(){}"),
+    "shaders/config.glsl": strToU8("#define ENABLE\n"),
+    "shaders/shaders.properties": strToU8(
+      "program.world-1/prepare.enabled=ENABLE",
+    ),
+  });
+  const pack = new ShaderPack(input, "en_US", -1);
+  assert.deepEqual(pack.stages, ["prepare", "final"]);
+  assert.deepEqual(pack.source("prepare").outputs, [4]);
+  assert.equal(pack.enabled("prepare", { ENABLE: "false" }), false);
+  assert.deepEqual(new ShaderPack(input).stages, ["prepare2", "final"]);
+});
+
+test("numeric promotion respects blocks, signatures and unsigned vector widths", () => {
+  const text = promote(`float sampleValue(float v){return v;}
+  void main(){float f=1.0;{int f=1;int y=f+1;}float x=f+1;
+  int k=3;float y=sampleValue(k);uvec2 z=uvec2(3u)+ivec2(k);}`);
+  assert.ok(text.includes("int y=f+1;"));
+  assert.ok(text.includes("float x=f+1.0;"));
+  assert.ok(text.includes("sampleValue(float(k))"));
+  assert.ok(text.includes("uvec2(3u)+uvec2(ivec2(k))"));
+});
+test("defer arrays and multiple uniform-dependent globals before the first use", () => {
+  const text = promote(`uniform float t;
+vec2 x[2]=vec2[2](vec2(t),vec2(1.));
+float a=t,b=t*2.0;
+void main(){float v=a+b;}`);
+  assert.ok(text.includes("vec2 x[2];"));
+  assert.ok(text.includes("float a,b;"));
+  assert.ok(text.indexOf("x=vec2[2]") > text.indexOf("main()"));
+  assert.ok(text.indexOf("b=t*2.0") < text.indexOf("float v="));
+});
+test("shadow helper parameters and gather use raw depth", () => {
+  const text = promote(`uniform sampler2DShadow shadowtex0;
+ float lookup(sampler2DShadow s,vec3 p){return texture(s,p);}
+ void main(){vec4 v=textureGather(shadowtex0,vec2(0.5),0.2);}`);
+  assert.ok(!text.includes("sampler2DShadow"));
+  assert.ok(text.includes("irisCompare(s,p)"));
+  assert.ok(text.includes("irisGather(shadowtex0,"));
+});
+test("volume byte counts, channel formats and numbered bindings", () => {
+  const pack = (format, layout, n) =>
+    new ShaderPack(
+      zipSync({
+        "shaders/shaders.properties": strToU8(
+          `texture.deferred.colortex6.1=vol.dat TEXTURE_3D ${format} 2 2 2 ${layout}`,
+        ),
+        "shaders/final.fsh": strToU8("void main(){}"),
+        "shaders/vol.dat": new Uint8Array(n),
+      }),
+    );
+  for (const [format, layout, n] of [
+    ["RGB16F", "RGB HALF_FLOAT", 48],
+    ["RGB8", "RGB UNSIGNED_BYTE", 24],
+    ["R8", "RED UNSIGNED_BYTE", 8],
+  ]) {
+    assert.equal(
+      pack(format, layout, n).volumes.get("texture.deferred.colortex6.1").data
+        .length,
+      n,
+    );
+    assert.throws(() => pack(format, layout, n - 1), /Invalid volume/);
+  }
+  assert.throws(() => pack("RGB8", "RGB HALF_FLOAT", 24), /Invalid volume/);
+});
+
+test("retain the instance name after a struct declaration", () => {
+  const code = promote(
+    "struct Params {int divisor;} params; void f(uint v){v /= params.divisor;}",
+  );
+  assert.ok(code.includes("v /= uint(params.divisor)"));
 });

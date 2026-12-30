@@ -4,22 +4,11 @@ import { Layer, select } from "./layer.ts";
 import * as T from "three";
 import type { ShaderPack, Settings } from "./pack.ts";
 const precision =
-  "precision highp float; precision highp int; precision highp sampler2D; precision highp sampler2DShadow;\n";
+  "precision highp float; precision highp int; precision highp sampler3D;precision highp sampler2D; precision highp sampler2DShadow;\n";
 function convert(code: string, vertex: boolean) {
-  const floats = new Set(
-    [...code.matchAll(/\bfloat\s+(\w+)/g)].map((m) => m[1]),
-  );
   return promote(code)
     .replace(/\bgl_FogFragCoord\b/g, "irisFogCoord")
     .replace(/\bposition\b/g, "irisPackPosition")
-    .replace(
-      /\b(\w+)(\s*(?:==|!=|[-+*/])\s*)(\d+)\b(?!\.)/g,
-      (expr, v, op, n) => (floats.has(v) ? expr + ".0" : expr),
-    )
-    .replace(
-      /(?<![\w.])(?<![eE][+-])(\d+)(\s*[-+*/]\s*)(\w+)/g,
-      (expr, n, op, v) => (floats.has(v) ? n + ".0" + op + v : expr),
-    )
     .replace(/\bvarying\b/g, vertex ? "out" : "in")
     .replace(/\battribute\s+vec4\s+mc_Entity\s*;/g, "uniform vec4 mc_Entity;")
     .replace(
@@ -29,13 +18,7 @@ function convert(code: string, vertex: boolean) {
     .replace(/\battribute\b/g, "in")
     .replace(/\btexture\b(?!\s*\()/g, "irisAlbedo")
     .replace(/\bshadow2D\b/g, "irisShadow")
-    .replace(/\btexture2D\b/g, "texture")
-    .replace(/\bsmoothstep\(\s*(\d+)\s*,\s*(\d+\.\d+)/g, "smoothstep($1.0,$2")
-    .replace(/(\d+\.\d+\s*\/\s*)(\d+)\b(?!\.)/g, "$1$2.0")
-    .replace(
-      /(?<![\w.])(?<![eE][+-])(\d+)(\s*-\s*[a-zA-Z_]\w*\s*\)\s*\+)/g,
-      "$1.0$2",
-    );
+    .replace(/\btexture2D\b/g, "texture");
 }
 function program(pack: ShaderPack, stage: string, options: Settings) {
   const v = pack.source(stage, options, ".vsh"),
@@ -58,6 +41,17 @@ function program(pack: ShaderPack, stage: string, options: Settings) {
     );
   if (vert.includes("irisFogCoord")) vert = "out float irisFogCoord;\n" + vert;
   if (frag.includes("irisFogCoord")) frag = "in float irisFogCoord;\n" + frag;
+  // WebGL needs an active output even when the pack only writes depth.
+  if (stage === "shadow")
+    for (const [decl, type, name] of frag.matchAll(
+      /\blayout\s*\([^)]*location[^)]*\)\s*out\s+(vec[234]|float)\s+(\w+)\s*;/g,
+    )) {
+      if (!new RegExp("\\b" + name + "\\b").test(frag.replace(decl, "")))
+        frag = frag.replace(
+          /void\s+main\s*\([^)]*\)\s*\{/,
+          (m) => m + name + "=" + type + "(0.);",
+        );
+    }
   if (stage === "shadow" && !/\bout\s+(?:vec[234]|float)|irisTarget/.test(frag))
     frag =
       "layout(location=0) out vec4 irisDepthOnly;\n" +
@@ -83,14 +77,23 @@ function solid(r = 255, g = 255, b = 255, a = 255) {
 export class Geometry {
   terrain?: Layer;
   water?: Layer;
+  sampledPlanes() {
+    const keys = new Set<string>();
+    for (const { vert, frag } of this.programs.values())
+      for (const [key] of (vert + "\n" + frag).matchAll(
+        /\b(?:colortex\d+|gaux[1-4])\b/g,
+      ))
+        keys.add(key);
+    return keys;
+  }
   private programs = new Map<string, ReturnType<typeof program>>();
   private materials = new Map<string, T.RawShaderMaterial>();
   private props: Properties;
   private waterID = 0;
   private white = solid();
   private lamp = solid();
-  private flat = solid(128, 128, 255);
-  private matte = solid(0, 0, 0, 0);
+  readonly flat = solid(128, 128, 255);
+  readonly matte = solid(0, 0, 0, 0);
   private sun = new T.OrthographicCamera(-42, 42, 42, -42, 0.1, 200);
   private shadow?: T.WebGLRenderTarget;
   hand?: Layer;
@@ -131,9 +134,13 @@ export class Geometry {
       }
     }
     if (shadow) {
-      this.programs.set("shadow", program(pack, "shadow", options));
+      const shader = program(pack, "shadow", options);
+      if (shader.outputs.length > limit || shader.outputs.some((id) => id > 1))
+        throw Error("Unsupported shadow MRT");
+      this.programs.set("shadow", shader);
       this.stages.unshift("shadow");
       this.shadow = new T.WebGLRenderTarget(2048, 2048, {
+        count: shader.outputs.length,
         depthTexture: new T.DepthTexture(2048, 2048),
       });
     }
@@ -241,6 +248,7 @@ export class Geometry {
         stage !== "gbuffers_water" ? (source.map ?? this.white) : state.gcolor,
       gtexture: source.map ?? this.white,
       lightmap: state.lightmap ?? this.lamp,
+      ...state.irisImages?.global,
       ...state.irisImages?.gbuffers,
       ...(stage === "shadow" ? state.irisImages?.shadow : {}),
     };
@@ -308,6 +316,9 @@ export class Geometry {
         obj.userData.irisStage !== false
       ) {
         saved.set(obj, obj.material);
+        const image = obj.material.map?.image;
+        if (!state.atlasSize && image?.width && image?.height)
+          state.atlasSize = new T.Vector2(image.width, image.height);
         if (this.water && obj.userData.irisStage === "gbuffers_water")
           waterMeshes.add(obj);
       }
@@ -350,7 +361,10 @@ export class Geometry {
         )
           this.shadow.depthTexture!.compareFunction = T.LessEqualCompare;
         state.shadowtex1 = state.shadowtex0 = this.shadow.depthTexture;
-        state.shadowcolor0 = state.shadowcolor = this.shadow.texture;
+        this.programs.get("shadow")!.outputs.forEach((id, i) => {
+          state["shadowcolor" + id] = this.shadow!.textures[i];
+          if (id === 0) state.shadowcolor = state.shadowcolor0;
+        });
         this.props.apply(state);
         scene.background = null;
         const hidden: T.Object3D[] = [];

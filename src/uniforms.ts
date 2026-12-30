@@ -6,6 +6,7 @@ const functions = new Map<string, (...args: number[]) => number>([
   ["in", (n, ...args) => +args.includes(n)],
   ["between", (n, a, b) => +(a <= n && n <= b)],
   ["abs", Math.abs],
+  ["equals", (a, b, tolerance) => +(Math.abs(a - b) <= tolerance)],
   ["floor", Math.floor],
   ["ceil", Math.ceil],
   ["round", Math.round],
@@ -61,6 +62,7 @@ function calc(op: string, a: number, b: number) {
       throw Error(op);
   }
 }
+let nextSmooth = 0;
 function compile(
   text: string,
   type: string,
@@ -68,7 +70,7 @@ function compile(
 ) {
   const tokens =
     text.match(
-      /[a-z_]\w*(?:\.(?:[xyzw]|[0-3]\.[0-3]))?|(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?|==|!=|<=|>=|&&|\|\||\S/gi,
+      /[a-z_]\w*(?:\.(?:[xyzwrgba]|[0-3]\.[0-3]))?|(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?|==|!=|<=|>=|&&|\|\||\S/gi,
     ) ?? [];
   if (tokens.length > 2048) throw Error("Property expression limit");
   let i = 0;
@@ -107,7 +109,13 @@ function compile(
           return params.at(-1)!(r);
         };
       } else {
-        const fn = t === "smooth" ? smooth : functions.get(t);
+        const key = --nextSmooth;
+        const fn =
+          t === "smooth"
+            ? params.length === 4
+              ? smooth
+              : (...a: number[]) => smooth(key, ...a)
+            : functions.get(t);
         if (!fn) throw Error("Unknown function");
         value = (r) => fn(...params.map((p) => p(r)));
       }

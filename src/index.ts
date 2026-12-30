@@ -1,3 +1,4 @@
+import { cloudMask } from "./clouds.ts";
 import { Properties } from "./uniforms.ts";
 import { attachment, plan, skyClock, biomeIds } from "./graph.ts";
 import { Geometry } from "./geometry.ts";
@@ -12,6 +13,7 @@ type Pass = {
   defaults: Record<string, number | boolean>;
   stage: string;
   outputs: number[];
+  volumeInputs: Set<string>;
   mat: T.RawShaderMaterial;
   targets: RT[];
   history: number[];
@@ -142,21 +144,24 @@ export class IrisPipeline {
           }),
         };
       }
-      const shaders = (custom ?? "") + fragment;
+      const shaders = (custom ?? "") + "\n" + fragment;
+      const used = new Set(
+        shaders.replace(/\buniform\s+\w+\s+[^;{}]+;/g, "").match(/\b\w+\b/g),
+      );
       if (
         outputs.length > gl.getParameter(gl.MAX_DRAW_BUFFERS) ||
         outputs.length > gl.getParameter(gl.MAX_COLOR_ATTACHMENTS)
       )
         throw Error("MRT budget exceeded");
       const uniforms: Record<string, T.IUniform> = Object.create(null);
+      const volumeInputs = new Set<string>();
       for (const m of shaders.matchAll(/\buniform\s+(?:\w+\s+)([^;{}]+);/g))
         for (const part of m[1].split(",")) {
           const name = part.trim().split(/[\s[=]/)[0];
           if (!/^\w+$/.test(name)) continue;
-          if (
-            shaders.match(new RegExp("\\b" + name + "\\b", "g"))!.length > 1
-          ) {
+          if (used.has(name)) {
             uniforms[name] = { value: null };
+            if (/^uniform\s+sampler3D\b/.test(m[0])) volumeInputs.add(name);
             this.inputs.add(name);
           }
         }
@@ -174,6 +179,7 @@ export class IrisPipeline {
         stage,
         defaults,
         outputs,
+        volumeInputs,
         mat,
         targets: [],
         history: [],
@@ -195,6 +201,7 @@ export class IrisPipeline {
     const shadow =
       mode !== "post" &&
       (this.early.some((p) => p.stage.startsWith("shadowcomp")) ||
+        this.inputs.has("shadowcolor1") ||
         this.inputs.has("shadowcolor0") ||
         this.inputs.has("shadowcolor") ||
         this.inputs.has("shadowtex0") ||
@@ -273,20 +280,29 @@ export class IrisPipeline {
             ?.join("\n") ?? "",
       )
       .join("\n");
-    for (const key of this.inputs) {
+    for (const key of new Set([
+      ...this.inputs,
+      ...(this.geometry?.sampledPlanes() ?? []),
+    ])) {
       const id = attachment(key);
       if (id === undefined || id > 15 || written.has(id)) continue;
       const name = "colortex" + id;
+      // A sampled but unwritten color plane has the Iris default RGBA8 format.
+      // Allocate once at resize; persistent planes retain their initial value.
+      const format =
+        metadata.match(new RegExp(name + "Format\\s*=\\s*(\\w+)"))?.[1] ??
+        "RGBA8";
       if (
-        !new RegExp(
-          "const\\s+int\\s+" + name + "Format\\s*=\\s*RGB(A)?8\\s*;",
-        ).test(metadata) ||
-        new RegExp(name + "Clear(?:Color|\\s*=\\s*false)").test(metadata)
+        !/^(?:R|RG|RGB|RGBA)(?:8|16|16F|32F)$/.test(format) ||
+        new RegExp(name + "ClearColor").test(metadata)
       )
         continue;
       this.declaredClears.set(
         id,
-        new T.WebGLRenderTarget(1, 1, { depthBuffer: false }),
+        new T.WebGLRenderTarget(1, 1, {
+          depthBuffer: false,
+          type: format.endsWith("8") ? T.UnsignedByteType : type,
+        }),
       );
       written.add(id);
     }
@@ -334,8 +350,48 @@ export class IrisPipeline {
   private images: Record<string, Record<string, T.Texture>> =
     Object.create(null);
   private decoded = new Map<Uint8Array, T.Texture>();
+  private clouds?: T.Texture;
   async loadNoise() {
+    for (const [key, path] of Object.entries(this.pack.properties)) {
+      const m =
+        /^texture\.(gbuffers|shadow|begin|prepare|shadowcomp|deferred|composite|final)\.(\w+)$/.exec(
+          key,
+        );
+      if (m && path === "minecraft:textures/environment/clouds.png")
+        (this.images[m[1]] ??= Object.create(null))[m[2]] = this.clouds ??=
+          cloudMask();
+    }
     let pixels = 0;
+    for (const [key, { data, w, h, d, format }] of this.pack.volumes) {
+      const [, group, name] = key.split(".");
+      let tex = this.decoded.get(data);
+      if (!tex) {
+        const half = format === "RGB16F",
+          color = format !== "R8";
+        let pixels: Uint16Array | Uint8Array = data;
+        if (color) {
+          const rgb = half ? new Uint16Array(data.slice().buffer) : data;
+          pixels = half
+            ? new Uint16Array(w * h * d * 4)
+            : new Uint8Array(w * h * d * 4);
+          for (let i = 0, j = 0; i < rgb.length; i += 3, j += 4) {
+            pixels[j] = rgb[i];
+            pixels[j + 1] = rgb[i + 1];
+            pixels[j + 2] = rgb[i + 2];
+            pixels[j + 3] = half ? 0x3c00 : 255;
+          }
+        }
+        const v = new T.Data3DTexture(pixels, w, h, d);
+        v.format = color ? T.RGBAFormat : T.RedFormat;
+        v.type = half ? T.HalfFloatType : T.UnsignedByteType;
+        v.minFilter = v.magFilter = T.LinearFilter;
+        v.wrapR = v.wrapS = v.wrapT = T.RepeatWrapping;
+        v.needsUpdate = true;
+        tex = v;
+        this.decoded.set(data, v);
+      }
+      (this.images[group] ??= Object.create(null))[name] = tex;
+    }
     for (const [key, data] of this.pack.images) {
       const [, group, name] = key.split(".");
       let tex = this.decoded.get(data);
@@ -452,7 +508,24 @@ export class IrisPipeline {
         darknessFactor: 0,
         darknessLightFactor: 0,
         ...biomeIds,
+        ...Object.fromEntries(
+          "NONE TAIGA EXTREME_HILLS JUNGLE MESA PLAINS SAVANNA ICY BEACH FOREST OCEAN DESERT RIVER SWAMP MUSHROOM NETHER THE_END UNDERGROUND MOUNTAIN"
+            .split(" ")
+            .map((n, i) => ["CAT_" + n, i]),
+        ),
+        biome_category: 5,
+        normals: this.geometry?.flat,
+        specular: this.geometry?.matte,
+        is_sneaking: false,
+        is_hurt: false,
+        is_on_ground: true,
+        is_sprinting: false,
+        is_burning: false,
+        heavyFog: false,
         pi: Math.PI,
+        PPT_NONE: 0,
+        PPT_RAIN: 1,
+        PPT_SNOW: 2,
         biome_precipitation: 1,
         eyePosition: camera.position,
         thunderStrength: 0,
@@ -522,6 +595,13 @@ export class IrisPipeline {
         previousCameraPosition: this.first
           ? camera.position
           : this.prevPosition,
+        dhPreviousProjection: this.first
+          ? camera.projectionMatrix
+          : this.prevProjection,
+        dhProjection: camera.projectionMatrix,
+        dhProjectionInverse: camera.projectionMatrixInverse,
+        dhNearPlane: camera.near,
+        dhFarPlane: camera.far,
         depthtex0: this.base.depthTexture,
         depthtex1: this.base.depthTexture,
         depthtex2: this.base.depthTexture,
@@ -543,10 +623,17 @@ export class IrisPipeline {
         ...extra,
       };
       r.debug.onShaderError = (g, p, v, f) => {
+        const logs = [
+          g.getShaderInfoLog(f),
+          g.getShaderInfoLog(v),
+          g.getProgramInfoLog(p),
+        ]
+          .filter(Boolean)
+          .join("\n");
         error =
-          g.getShaderInfoLog(f) ||
-          g.getShaderInfoLog(v) ||
+          logs.split("\n").find((line) => /^ERROR:/i.test(line)) ||
           g.getProgramInfoLog(p) ||
+          logs ||
           "GLSL link error";
       };
       let sequence = 0;
@@ -562,12 +649,24 @@ export class IrisPipeline {
           reads,
           writes,
         });
+      state.irisFogstart = state.fogStart;
+      state.irisFogend = state.fogEnd;
+      state.irisFogscale = 1 / Math.max(1e-6, state.fogEnd - state.fogStart);
+      state.irisFogdensity =
+        scene.fog instanceof T.FogExp2 ? scene.fog.density : 0;
+      state.irisFogcolor = new T.Vector4(
+        state.fogColor.r,
+        state.fogColor.g,
+        state.fogColor.b,
+        1,
+      );
       const buffers = new Map(this.history);
       for (const [id, rt] of this.declaredClears) buffers.set(id, rt.texture);
       const run = ({
         stage,
         defaults,
         outputs,
+        volumeInputs,
         mat,
         targets,
         history,
@@ -590,18 +689,38 @@ export class IrisPipeline {
           state.irisFocus = focus[idx].texture;
         }
         const target = targets[this.frame % targets.length];
+        const missing: string[] = [];
         for (const [key, u] of Object.entries(mat.uniforms)) {
           const id = attachment(key);
+          const image = this.images[stage.replace(/\d+$/, "")]?.[key];
           u.value =
-            this.images[stage.replace(/\d+$/, "")]?.[key] ??
+            (image instanceof T.Data3DTexture && !volumeInputs.has(key)
+              ? undefined
+              : image) ??
+            this.images.global?.[key] ??
             (id === undefined
               ? (state[key] ?? defaults[key])
               : buffers.get(id));
-          if (u.value === undefined) throw Error(`${stage}: missing ${key}`);
+          if (u.value === undefined) {
+            missing.push(key);
+            delete mat.uniforms[key];
+          }
         }
         this.quad.material = mat;
         r.setRenderTarget(target);
         r.render(this.quad, this.screen);
+        if (missing.length) {
+          // Local variables may shadow uniforms. Only linked uniforms require a binding.
+          const linked = (
+            r.properties.get(mat) as {
+              currentProgram?: { getUniforms(): { map: object } };
+            }
+          ).currentProgram?.getUniforms().map;
+          for (const key of missing) {
+            if (!linked || Object.hasOwn(linked, key))
+              throw Error(stage + ": missing " + key);
+          }
+        }
         const glError = this.first ? gl.getError() : 0;
         if (error || glError !== gl.NO_ERROR)
           throw Error(stage + ": " + (error || "WebGL error"));
@@ -638,8 +757,13 @@ export class IrisPipeline {
         this.props.apply(state);
       early("begin");
       const afterShadow = () => {
-        if (this.onPass && state.shadowcolor0)
-          trace("shadow", {}, { shadowcolor0: state.shadowcolor0.id });
+        state.atlasSize ??= new T.Vector2(1, 1);
+        if (this.onPass) {
+          const writes: Record<string, number> = {};
+          for (const key of ["shadowcolor0", "shadowcolor1"])
+            if (state[key]) writes[key] = state[key].id;
+          if (Object.keys(writes).length) trace("shadow", {}, writes);
+        }
         early("shadowcomp");
         early("prepare");
       };
@@ -728,7 +852,7 @@ export class IrisPipeline {
   }
   dispose() {
     for (const tex of this.decoded.values()) {
-      (tex.image as ImageBitmap).close();
+      if (tex.image instanceof ImageBitmap) tex.image.close();
       tex.dispose();
     }
     this.decoded.clear();
@@ -742,6 +866,7 @@ export class IrisPipeline {
     for (const p of this.passes) {
       p.mat.dispose();
     }
+    this.clouds?.dispose();
     this.declaredClears.forEach((t) => t.dispose());
     this.pool.forEach((t) => t.dispose());
     if (this.noise.image instanceof ImageBitmap) this.noise.image.close();

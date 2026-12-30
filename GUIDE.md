@@ -62,3 +62,27 @@ The pack reader checks the selected world directory before the base directory.
 It also tracks Boolean switches used only by program conditions. Use `onPass`
 to check actual submissions. An inventory entry is not a submission.
 WebGL 2 does not execute native compute programs.
+
+## GLSL and volume textures (0.7.0)
+
+The converter now tracks local scopes, function signatures, numeric types and
+some struct fields. It moves supported global initializers into `main` if they
+use uniforms. This is not a complete GLSL parser. Check the driver log for
+unsupported expressions. Do not use the converter as a sandbox.
+
+Call `await pipeline.loadNoise()` before the first render. It loads PNGs and
+raw 3D textures from the pack. Use R8 with RED UNSIGNED_BYTE, RGB8 with RGB
+UNSIGNED_BYTE, or RGB16F with RGB HALF_FLOAT. Data must be tightly packed.
+The loader checks the byte count. RGB volumes get an opaque alpha channel.
+Numbered keys can bind one volume per stage group and sampler. They do not
+select different volumes for each numbered pass.
+
+The shadow pass can write shadowcolor0 and shadowcolor1. A single raw depth
+texture supplies both depth names. The comparison helper does not implement
+hardware PCF. The 2D gather helper uses mip level 0 and clamps at the edges.
+Clouds use a generated mask. The DH projection aliases use the scene camera,
+not a separate distant terrain renderer. Override the player and weather
+values in the fifth argument of `render`. Use the actual scene state.
+
+A successful draw does not confirm that every program ran. Compare `onPass`
+with the inventory. WebGL 2 still cannot run native compute or storage images.
